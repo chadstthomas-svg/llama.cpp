@@ -2057,21 +2057,44 @@ static void ggml_compute_forward_concat_f32(
 
     const float * x;
 
-    // TODO: smarter multi-theading
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = ith; i2 < ne2; i2 += nth) {
-            for (int i1 = 0; i1 < ne1; i1++) {
-                for (int i0 = 0; i0 < ne0; i0++) {
-                    if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
-                        x = (const float *) ((const char *)src0->data + (i0       )*nb00 + (i1       )*nb01 + (i2       )*nb02 + (i3       )*nb03);
-                    } else {
-                        x = (const float *) ((const char *)src1->data + (i0 - o[0])*nb10 + (i1 - o[1])*nb11 + (i2 - o[2])*nb12 + (i3 - o[3])*nb13);
-                    }
+    // Tiled + general thread split. The element mapping (branch + address
+    // math below) is IDENTICAL to the previous naive row-major loop — copies
+    // are bit-exact by construction — only the iteration order changed:
+    //   * threads now split the FLATTENED (i3,i2,i1-tile,i0-tile) range
+    //     instead of `i2` only, which left every thread but ith=0 idle for
+    //     the hot shape (ne2 == 1: the GDN conv-window gather, measured
+    //     7.2% of process samples at pp2048 / 78% of GDN CPU time);
+    //   * 16x16 tiles keep BOTH streams cache-resident: the transposed
+    //     src1 view reads at 40 KB strides (one useful cache line per
+    //     element in row-major order) while the dst rows run contiguous.
+    constexpr int64_t T0 = 16, T1 = 16;
+    const int64_t nt0 = (ne0 + T0 - 1) / T0;
+    const int64_t nt1 = (ne1 + T1 - 1) / T1;
+    const int64_t nt  = nt0 * nt1;
+    const int64_t n_outer = (int64_t) ne3 * ne2;
 
-                    float * y = (float *)((char *)dst->data + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+    for (int64_t t = ith; t < n_outer * nt; t += nth) {
+        const int64_t i3 = t / (ne2 * nt);
+        const int64_t i2 = (t / nt) % ne2;
+        const int64_t t1 = (t % nt) / nt0;
+        const int64_t t0 = (t % nt) % nt0;
 
-                    *y = *x;
+        const int64_t i0_lo = t0 * T0;
+        const int64_t i1_lo = t1 * T1;
+        const int64_t i0_hi = i0_lo + T0 < ne0 ? i0_lo + T0 : ne0;
+        const int64_t i1_hi = i1_lo + T1 < ne1 ? i1_lo + T1 : ne1;
+
+        for (int64_t i1 = i1_lo; i1 < i1_hi; i1++) {
+            for (int64_t i0 = i0_lo; i0 < i0_hi; i0++) {
+                if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
+                    x = (const float *) ((const char *)src0->data + (i0       )*nb00 + (i1       )*nb01 + (i2       )*nb02 + (i3       )*nb03);
+                } else {
+                    x = (const float *) ((const char *)src1->data + (i0 - o[0])*nb10 + (i1 - o[1])*nb11 + (i2 - o[2])*nb12 + (i3 - o[3])*nb13);
                 }
+
+                float * y = (float *)((char *)dst->data + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+
+                *y = *x;
             }
         }
     }
@@ -4132,6 +4155,13 @@ static void ggml_compute_forward_rms_norm_f32(
     GGML_ASSERT(eps >= 0.0f);
 
     // TODO: optimize
+    // (U32 experiment: an AVX-512 rewrite of the sum + fused-mul loops was
+    // measured neutral on the off config — 104.05/104.30/104.29 vs 104.28 —
+    // so it was reverted (net-zero, extra risk). The profile shows this op
+    // at 3.5-4.5% of cycles but it is row-parallel (ith/nth) and not
+    // wall-critical; a separate NPU-FA -3 t/s drift observed in the same
+    // window SURVIVED the revert (100.40) and was therefore NOT caused by
+    // this op — see U32 for the unresolved fa3=103.31 vs 100.x ledger.)
     for (int64_t i03 = 0; i03 < ne03; i03++) {
         for (int64_t i02 = 0; i02 < ne02; i02++) {
             for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
@@ -9948,6 +9978,9 @@ static void ggml_compute_forward_ssm_conv_f32(
     GGML_ASSERT(src0->nb[0] == sizeof(float));
     GGML_ASSERT(src1->nb[0] == sizeof(float));
     GGML_ASSERT(src0->nb[1] == src0->ne[0]*sizeof(float));
+    // R2-8: the row loop addresses c[i0 + i1*nc] and x[i1] directly.
+    GGML_ASSERT(src1->nb[1] == (size_t)nc * sizeof(float));
+    GGML_ASSERT(dst->nb[0] == sizeof(float));
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
@@ -9967,9 +10000,15 @@ static void ggml_compute_forward_ssm_conv_f32(
 
             // TODO: transpose the output for smaller strides for big batches?
             // d_inner
+            // (2026-11-07 experiment: an AVX512 dword-gather vectorization
+            // across 16 rows measured 10.4% SLOWER than this scalar loop —
+            // gather latency on 8 KB-spaced conv_x rows beats scalar issue —
+            // so the scalar form is deliberate; see U26-TASKLIST "step-2 menu".)
             for (int i1 = 0; i1 < ir; ++i1) {
                 // rowwise dot product
-                // NOTE: not using ggml_vec_dot_f32, because its sum is in double precision
+                // NOTE: not using ggml_vec_dot_f32 because its SIMD lane-tree/FMA
+                // accumulation differs from this sequential float sum (only the
+                // no-SIMD fallback accumulates in double)
                 float sumf = 0.0f;
 
                 // d_conv
@@ -11147,6 +11186,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     GGML_ASSERT(ggml_is_contiguous(src_state));
 
     GGML_ASSERT(src_g->ne[0] == 1 || src_g->ne[0] == S_v);
+    // R2-4: the row dots read S_v floats from q/k rows — the graph contract
+    // (and the model layer's S_k == S_v) must hold or this reads OOB.
+    GGML_ASSERT(src_q->ne[0] == S_v && src_k->ne[0] == S_v);
     GGML_ASSERT(src_beta->ne[0] == 1);
 
     GGML_TENSOR_LOCALS(int64_t, neq, src_q, ne);
@@ -11240,6 +11282,12 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             } else {
                 ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
             }
+            // (2026-11-07 (a)-experiments, both bit-exact, both wall-NEGATIVE
+            // on pp2048 and both reverted: fusing the delta/mad/q-dot loops
+            // into one state pass cost 6.2 t/s; an inline twin of
+            // ggml_vec_dot_f32 at the two dot sites cost 1.4 t/s — the
+            // original split-loop + out-of-line-dot structure stands as the
+            // measured optimum. See U26-TASKLIST "step-2 menu" for numbers.)
 
             // delta[j] = sum_i S[i][j] * k[i] = dot(row j of M, k)
             for (int64_t j = 0; j < S_v; ++j) {

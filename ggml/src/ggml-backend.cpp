@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <unordered_map>
 #include <vector>
+#include <chrono>
 
 #ifdef __APPLE__
 #include <sys/types.h>
@@ -912,10 +913,38 @@ static int ggml_backend_sched_backend_from_buffer(ggml_backend_sched_t sched, co
 static char causes[GGML_DEFAULT_GRAPH_SIZE*16 + GGML_SCHED_MAX_SPLITS_DEBUG*GGML_SCHED_MAX_SPLIT_INPUTS][128]; // debug only
 #define SET_CAUSE(node, ...) sprintf(causes[hash_id(node)], __VA_ARGS__)
 #define GET_CAUSE(node) causes[hash_id(node)]
+
 #else
 #define SET_CAUSE(node, ...)
 #define GET_CAUSE(node) ""
 #endif
+
+// U34 diagnostic: where does a NAMED node get assigned? (result_output = the
+// lm_head logits dst — pre-allocated on a CPU buffer pins it via 1.dst).
+int sched_build_seq = 0;  // U34 cross-TU diagnostic tag
+static void sched_named_trace(const char * cause, const struct ggml_tensor * t) {
+    static const bool on = [] { const char * v = getenv("GGML_AIE_TRACE_SCHED"); return v && *v; }();
+    if (on && t && t->name[0]) fprintf(stderr, "[sched-named] b=%d node=%s cause=%s\n", sched_build_seq, t->name, cause);
+}
+
+// U27 (ggml-aie): read once — FA src affinity below only runs when
+// GGML_AIE_ATTENTION=1 (the backend's own eligibility env contract)
+static bool sched_aie_fa_affinity(void) {
+    static const bool on = [] {
+        const char * v = getenv("GGML_AIE_ATTENTION");
+        return v != nullptr && strcmp(v, "1") == 0;
+    }();
+    return on;
+}
+
+// U28: same env-gated affinity hook for the chunked GDN op (GGML_AIE_GDN=1).
+static bool sched_aie_gdn_affinity(void) {
+    static const bool on = [] {
+        const char * v = getenv("GGML_AIE_GDN");
+        return v != nullptr && strcmp(v, "1") == 0;
+    }();
+    return on;
+}
 
 // returns the backend that should be used for the node based on the current locations
 static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, struct ggml_tensor * tensor) {
@@ -923,6 +952,7 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
     int cur_backend_id = ggml_backend_sched_backend_from_buffer(sched, tensor, tensor);
     if (cur_backend_id != -1) {
         SET_CAUSE(tensor, "1.dst");
+        sched_named_trace("1.dst", tensor);
         return cur_backend_id;
     }
 
@@ -945,6 +975,7 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
     if (tensor->flags & GGML_TENSOR_FLAG_INPUT) {
         cur_backend_id = sched->n_backends - 1; // last backend (assumed CPU)
         SET_CAUSE(tensor, "1.inp");
+        sched_named_trace("1.inp", tensor);
         return cur_backend_id;
     }
 
@@ -971,16 +1002,74 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
                     for (int b = 0; b < src_backend_id; b++) {
                         if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
                             SET_CAUSE(tensor, "1.off");
+                            sched_named_trace("1.off", tensor);
                             return b;
                         }
                     }
                 }
                 SET_CAUSE(tensor, "1.wgt%d", i);
+                if (tensor->name[0]) {
+                    static const bool on = [] { const char * v = getenv("GGML_AIE_TRACE_SCHED"); return v && *v; }();
+                    if (on) fprintf(stderr, "[sched-named] b=%d node=%s cause=1.wgt src_backend=%d last=%d host=%d offload=%d buft=%s\n",
+                        sched_build_seq, tensor->name, src_backend_id, sched->n_backends - 1,
+                        (int) ggml_backend_buffer_is_host(src->buffer),
+                        (int) sched->op_offload,
+                        src->buffer ? ggml_backend_buffer_name(src->buffer) : "null");
+                }
                 return src_backend_id;
             }
         }
     }
 
+    // U27 (ggml-aie): FLASH_ATTN_EXT backend affinity. Gated on
+    // GGML_AIE_ATTENTION=1 — with the env unset this branch never runs, so
+    // scheduling is byte-for-byte the upstream behavior above.
+    // The upstream FA exclusion (sinks too small) stays in force for the
+    // WEIGHTS loop; the srcs that actually decide where FA can run are K/V,
+    // which are views of the pre-allocated KV cache: their own buffer is not
+    // bound at split time (views get it later in ggml_backend_view_init) and
+    // the KV buffer's usage is ANY, not WEIGHTS — so resolve through
+    // view_src and probe backends with the exact priority+supports_op rule
+    // MUL_MAT weights use (ggml_backend_sched_backend_from_buffer): the
+    // ggml-aie backend claims the node only when aie_fa_eligible() passes
+    // inside its supports_op, otherwise the probe falls through to whichever
+    // backend would have run FA anyway (CPU/Vulkan).
+    // U28 GDN: the op's srcs (incl. the state, which build_rs copies into a
+    // FRESH tensor) are unbound at split time — no buffer to anchor on, and
+    // unlike FA the handler needs no buffer affinity at all (it marshals
+    // host tensors into its own BOs). Probe the AIE backend directly; the
+    // claim happens only when aie_gdn_eligible() passes inside its
+    // supports_op, otherwise normal assignment proceeds untouched.
+    if (tensor->op == GGML_OP_GATED_DELTA_NET && sched_aie_gdn_affinity()) {
+        for (int i = 0; i < sched->n_backends; i++) {
+            const char * nm = ggml_backend_name(sched->backends[i]);
+            if (nm && strstr(nm, "AIE") &&
+                ggml_backend_supports_op(sched->backends[i], tensor)) {
+                SET_CAUSE(tensor, "1.gdn-direct");
+                return i;
+            }
+        }
+    }
+
+    if (tensor->op == GGML_OP_FLASH_ATTN_EXT && sched_aie_fa_affinity()) {
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            const struct ggml_tensor * src = tensor->src[i];
+            if (src == NULL) {
+                continue;
+            }
+            const struct ggml_backend_buffer * buf = src->view_src ? src->view_src->buffer : src->buffer;
+            if (buf == NULL) {
+                continue;   // q/inputs are not pre-allocated — cannot anchor on them
+            }
+            const int src_backend_id = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
+            if (src_backend_id != -1) {
+                SET_CAUSE(tensor, "1.fa%d", i);
+                return src_backend_id;
+            }
+        }
+    }
+
+    sched_named_trace("none", tensor);
     return -1;
 }
 
@@ -1055,8 +1144,34 @@ static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, stru
     return buft != NULL && ggml_backend_supports_buft(sched->backends[backend_id], buft);
 }
 
+// GGML_AIE_TRACE_SCHED: where do FLASH_ATTN_EXT nodes end up, and who is asked?
+// (stderr fprintf: the sched's own assignment print is GGML_LOG_DEBUG, which
+//  the common logger filters out of normal runs)
+static bool sched_trace_fa_env(void) {
+    static const bool trace = getenv("GGML_AIE_TRACE_SCHED") != nullptr;
+    return trace;
+}
+
+static void sched_trace_fa(const char * phase, ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    if (!sched_trace_fa_env()) return;
+    for (int i = 0; i < graph->n_nodes; i++) {
+        struct ggml_tensor * n = graph->nodes[i];
+        if (n->op != GGML_OP_FLASH_ATTN_EXT) continue;
+        const int bid = tensor_backend_id(n);
+        fprintf(stderr, "[sched-fa] %s: node=%s id=%d backend=%s\n",
+                phase, n->name, i,
+                bid >= 0 ? ggml_backend_name(sched->backends[bid]) : "NULL");
+    }
+}
+
 static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, struct ggml_tensor * node, int cur_backend_id, int * node_backend_id) {
-    if (ggml_backend_supports_op(sched->backends[cur_backend_id], node)) {
+    const bool ok = ggml_backend_supports_op(sched->backends[cur_backend_id], node);
+    if (sched_trace_fa_env() && node->op == GGML_OP_FLASH_ATTN_EXT) {
+        fprintf(stderr, "[sched-fa] consult: node=%s cur=%d(%s) ok=%d\n",
+                node->name, cur_backend_id, ggml_backend_name(sched->backends[cur_backend_id]), (int) ok);
+    }
+    sched_named_trace(ok ? "p2.keep" : "p2.drop", node);
+    if (ok) {
         *node_backend_id = cur_backend_id;
         SET_CAUSE(node, "2.sup");
     }
@@ -1064,6 +1179,7 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
 
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
 void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    sched_build_seq++;
     // reset splits
     sched->n_splits = 0;
     sched->n_graph_inputs = 0;
@@ -1084,6 +1200,16 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     graph->uid = ggml_graph_next_uid();
 
+    if (sched_trace_fa_env()) {
+        static bool printed_backends = false;
+        if (!printed_backends) {
+            printed_backends = true;
+            for (int b = 0; b < sched->n_backends; b++) {
+                fprintf(stderr, "[sched-fa] backend[%d]=%s\n", b, ggml_backend_name(sched->backends[b]));
+            }
+        }
+    }
+
     // pass 1: assign backends to ops with pre-allocated inputs
     for (int i = 0; i < graph->n_leafs; i++) {
         struct ggml_tensor * leaf = graph->leafs[i];
@@ -1098,6 +1224,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         struct ggml_tensor * node = graph->nodes[i];
         int * node_backend_id = &tensor_backend_id(node);
         // do not overwrite user assignments
+        if (*node_backend_id != -1 && node->name[0]) {
+            static const bool on = [] { const char * v = getenv("GGML_AIE_TRACE_SCHED"); return v && *v; }();
+            if (on) fprintf(stderr, "[sched-named] b=%d pass1 SKIP node=%s stale_id=%d\n", sched_build_seq, node->name, *node_backend_id);
+        }
         if (*node_backend_id == -1) {
             *node_backend_id = ggml_backend_sched_backend_id_from_cur(sched, node);
 
@@ -1120,6 +1250,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 #endif
         }
     }
+
+    sched_trace_fa("after-pass1", sched, graph);
 
     // pass 2: expand current backend assignments
     // assign the same backend to adjacent nodes
@@ -1201,6 +1333,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         }
     }
 
+    sched_trace_fa("after-pass2", sched, graph);
+
     // pass 3: upgrade nodes to higher prio backends with compatible buffer types
     // if the tensor is already in the same buffer type (*) as another higher priority backend, we should move it there
     // however, we also need to verify that the sources are in compatible buffer types
@@ -1234,6 +1368,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         n_supported_best = n_supported;
                         *node_backend_id = b;
                         SET_CAUSE(node, "3.best");
+                        sched_named_trace("3.best", node);
                     }
                 }
             }
@@ -1255,12 +1390,15 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     if (supported) {
                         *node_backend_id = b;
                         SET_CAUSE(node, "3.upg");
+                        sched_named_trace("3.upg", node);
                         break;
                     }
                 }
             }
         }
     }
+
+    sched_trace_fa("after-pass3", sched, graph);
 
     // pass 4: assign backends to remaining src from dst and view_src
     for (int i = 0; i < graph->n_nodes; i++) {
@@ -1294,6 +1432,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         GGML_ASSERT(*cur_backend_id != -1);
     }
 
+    sched_trace_fa("after-pass4", sched, graph);
+
     // pass 5: split graph, find tensors that need to be copied
     {
         int i_split = 0;
@@ -1318,6 +1458,12 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             }
 
             const int node_backend_id = tensor_backend_id(node);
+
+            if (node->name[0]) {
+                static const bool on = [] { const char * v = getenv("GGML_AIE_TRACE_SCHED"); return v && *v; }();
+                if (on) fprintf(stderr, "[sched-named] b=%d pass5 node=%s node_id=%d cur_split_id=%d\n",
+                    sched_build_seq, node->name, node_backend_id, cur_backend_id);
+            }
 
             GGML_ASSERT(node_backend_id != -1); // all nodes should be assigned by now, this can happen if there is no CPU fallback
 
@@ -1399,6 +1545,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         split->i_end = graph->n_nodes;
         sched->n_splits = i_split + 1;
     }
+
+    sched_trace_fa("after-split", sched, graph);
 
     if (sched->debug) {
         ggml_backend_sched_print_assignments(sched, graph);
@@ -1602,6 +1750,21 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     for (int i = 0; i < sched->n_splits; ++i) {
         sched->splits[i].graph.uid = ggml_graph_next_uid();
     }
+
+    // U34 diagnostic: final split table (which backend owns which node range)
+    {
+        static const bool on = [] { const char * v = getenv("GGML_AIE_TRACE_SCHED"); return v && *v; }();
+        if (on) {
+            fprintf(stderr, "[sched-named] b=%d n_splits=%d\n", sched_build_seq, sched->n_splits);
+            for (int i = 0; i < sched->n_splits; i++) {
+                const struct ggml_backend_sched_split * sp = &sched->splits[i];
+                const char * first = (sp->i_start < sp->i_end && graph->nodes[sp->i_start]) ? graph->nodes[sp->i_start]->name : "-";
+                fprintf(stderr, "[sched-named] b=%d split[%d] backend=%d(%s) range=[%d,%d) first=%s\n",
+                    sched_build_seq, i, sp->backend_id, ggml_backend_name(sched->backends[sp->backend_id]),
+                    sp->i_start, sp->i_end, first[0] ? first : "-");
+            }
+        }
+    }
 }
 
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
@@ -1673,6 +1836,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+        static const bool probe_sched = getenv("GGML_AIE_FA_PROBE") != nullptr;
+        const auto _s_t0 = std::chrono::steady_clock::now();
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
@@ -1811,6 +1976,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        const auto _s_t1 = std::chrono::steady_clock::now();
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
@@ -1851,6 +2017,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         // record the event of this split
+        if (probe_sched) {
+            const auto _s_t2 = std::chrono::steady_clock::now();
+            fprintf(stderr, "[aie-probe] +%.3f sched %s nodes=%d inputs=%d sync+copy=%.1f compute=%.1f iter=%.1f\n",
+                    std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+                    ggml_backend_name(split_backend), split->graph.n_nodes, split->n_inputs,
+                    std::chrono::duration<double, std::milli>(_s_t1 - _s_t0).count(),
+                    std::chrono::duration<double, std::milli>(_s_t2 - _s_t1).count(),
+                    std::chrono::duration<double, std::milli>(_s_t2 - _s_t0).count());
+        }
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
