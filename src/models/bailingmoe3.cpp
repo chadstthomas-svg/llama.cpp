@@ -42,6 +42,56 @@ void llama_model_bailingmoe3::load_arch_hparams(llama_model_loader & ml) {
         case 42: type = hparams.n_embd == 2560 && hparams.n_expert == 512 ? LLM_TYPE_124B_A5_1B : LLM_TYPE_UNKNOWN; break;
         default: type = LLM_TYPE_UNKNOWN;
     }
+
+    loop_start  = 0;
+    loop_end    = 0;
+    loop_count  = 1;
+    reenter_dim = 256;
+    ml.get_key(LLM_KV_LOOP_START, loop_start, false);
+    ml.get_key(LLM_KV_LOOP_END,   loop_end,   false);
+    ml.get_key(LLM_KV_LOOP_COUNT, loop_count, false);
+    ml.get_key(std::string(llm_arch_name(arch)) + ".loop.reenter_dim", reenter_dim, false);
+
+    n_phys = (int) hparams.n_layer();
+    if (loop_count > 1) {
+        if (loop_start >= loop_end || loop_end > (uint32_t) n_phys || hparams.n_layer_nextn > 0) {
+            throw std::runtime_error(format("bailingmoe3: invalid loop [%u, %u) count=%u n_phys=%d nextn=%u",
+                    loop_start, loop_end, loop_count, n_phys, hparams.n_layer_nextn));
+        }
+        const size_t n_slot = (size_t) n_phys + (size_t) (loop_count - 1) * (loop_end - loop_start);
+        if (n_slot > LLAMA_MAX_LAYERS) {
+            throw std::runtime_error(format("bailingmoe3: %zu cache slots exceed LLAMA_MAX_LAYERS (%d)",
+                    n_slot, LLAMA_MAX_LAYERS));
+        }
+        hparams.n_layer_all = (uint32_t) n_slot;
+        for (int il = n_phys; il < (int) n_slot; ++il) {
+            const int p = layer_phys(il);
+            hparams.n_head_arr[il]         = hparams.n_head_arr[p];
+            hparams.n_head_kv_arr[il]      = hparams.n_head_kv_arr[p];
+            hparams.n_ff_arr[il]           = hparams.n_ff_arr[p];
+            hparams.n_ff_exp_arr[il]       = hparams.n_ff_exp_arr[p];
+            hparams.n_expert_used_arr[il]  = hparams.n_expert_used_arr[p];
+            hparams.is_swa_impl[il]        = hparams.is_swa_impl[p];
+            hparams.is_recr_impl[il]       = hparams.is_recr_impl[p];
+            hparams.rope_pattern[il]       = hparams.rope_pattern[p];
+            hparams.kv_source_impl[il]     = (uint32_t) il;
+            hparams.swiglu_clamp_exp[il]   = hparams.swiglu_clamp_exp[p];
+            hparams.swiglu_clamp_shexp[il] = hparams.swiglu_clamp_shexp[p];
+            hparams.swiglu_clamp[il]       = hparams.swiglu_clamp[p];
+        }
+    }
+}
+
+int llama_model_bailingmoe3::layer_phys(int il) const {
+    return il < n_phys ? il : (int) loop_start + (il - n_phys) % (int) (loop_end - loop_start);
+}
+
+void llama_model_bailingmoe3::post_arch_tensors(llama_model_loader &) {
+    if (loop_count > 1) {
+        for (int il = n_phys; il < (int) hparams.n_layer(); ++il) {
+            layers[il] = layers[layer_phys(il)];
+        }
+    }
 }
 
 void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
@@ -68,7 +118,7 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
     const int trunk_flags = nf.trunk;
     const int mtp_flags   = nf.mtp;
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = 0; il < n_phys; ++il) {
         auto & layer = layers[il];
 
         layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", il), { n_embd }, trunk_flags);
@@ -151,6 +201,16 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
         layer.nextn.hnorm = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM, "weight", il), { n_embd }, flags);
         layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_LAYER_OUT_NORM, "weight", il), { n_embd }, flags);
     }
+
+    if (loop_count > 1) {
+        loop_pass_emb     = create_tensor(tn(LLM_TENSOR_LOOP_PASS_EMB,     "weight"), { n_embd, (int64_t) loop_count }, TENSOR_NOT_REQUIRED);
+        loop_reenter_norm = create_tensor(tn(LLM_TENSOR_LOOP_REENTER_NORM, "weight"), { n_embd }, TENSOR_NOT_REQUIRED);
+        if (loop_reenter_norm != nullptr) {
+            const int64_t rdim = (int64_t) reenter_dim;
+            loop_reenter_down = create_tensor(tn(LLM_TENSOR_LOOP_REENTER_DOWN, "weight"), { n_embd, rdim }, TENSOR_NOT_REQUIRED);
+            loop_reenter_up   = create_tensor(tn(LLM_TENSOR_LOOP_REENTER_UP,   "weight"), { rdim, n_embd }, TENSOR_NOT_REQUIRED);
+        }
+    }
 }
 
 std::unique_ptr<llm_graph_context> llama_model_bailingmoe3::build_arch_graph(const llm_graph_params & params) const {
@@ -216,7 +276,9 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
     GGML_ASSERT(ubatch.equal_seqs());
     GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
 
-    for (int il = 0; il < n_layer; ++il) {
+    const auto & m = static_cast<const llama_model_bailingmoe3 &>(model);
+
+    auto run_layer = [&](int il, int ip, bool is_last_layer) {
         res->t_layer_inp[il] = inpL;
 
         const auto & layer = model.layers[il];
@@ -319,7 +381,7 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
             cb(cur, "mla_out", il);
         }
 
-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        if (is_last_layer && crop_before_nextn(inp_out_ids)) {
             cur = ggml_get_rows(ctx0, cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -327,7 +389,7 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
         cur = build_norm(ffn_inp, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
 
-        if ((uint32_t) il < hparams.n_layer_dense_lead) {
+        if ((uint32_t) ip < hparams.n_layer_dense_lead) {
             cur = build_ffn(cur,
                     layer.ffn_up, nullptr, nullptr,
                     layer.ffn_gate, nullptr, nullptr,
@@ -358,6 +420,38 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
         inpL = cur;
+    };
+
+    if (m.loop_count <= 1) {
+        for (int il = 0; il < n_layer; ++il) {
+            run_layer(il, il, il == n_layer - 1);
+        }
+    } else {
+        for (int il = 0; il < (int) m.loop_start; ++il) {
+            run_layer(il, il, false);
+        }
+        const int band_len = (int) (m.loop_end - m.loop_start);
+        for (uint32_t k = 0; k < m.loop_count; ++k) {
+            if (m.loop_pass_emb) {
+                ggml_tensor * pemb = ggml_view_1d(ctx0, m.loop_pass_emb, n_embd,
+                        (size_t) k * m.loop_pass_emb->nb[1]);
+                inpL = ggml_add(ctx0, inpL, pemb);
+            }
+            if (k > 0 && m.loop_reenter_norm && m.loop_reenter_down && m.loop_reenter_up) {
+                ggml_tensor * rn = build_norm(inpL, m.loop_reenter_norm, nullptr, LLM_NORM_RMS, -1);
+                ggml_tensor * delta = ggml_mul_mat(ctx0, m.loop_reenter_up,
+                        ggml_silu(ctx0, ggml_mul_mat(ctx0, m.loop_reenter_down, rn)));
+                inpL = ggml_add(ctx0, inpL, delta);
+            }
+            for (int ip = (int) m.loop_start; ip < (int) m.loop_end; ++ip) {
+                const int il = k == 0 ? ip : m.n_phys + (int) (k - 1) * band_len + (ip - (int) m.loop_start);
+                const bool is_last = (m.loop_end == (uint32_t) m.n_phys && k == m.loop_count - 1 && ip == (int) m.loop_end - 1);
+                run_layer(il, ip, is_last);
+            }
+        }
+        for (int il = (int) m.loop_end; il < m.n_phys; ++il) {
+            run_layer(il, il, il == m.n_phys - 1);
+        }
     }
 
     ggml_tensor * cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);
