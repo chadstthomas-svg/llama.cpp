@@ -89,7 +89,13 @@ int llama_model_bailingmoe3::layer_phys(int il) const {
 void llama_model_bailingmoe3::post_arch_tensors(llama_model_loader &) {
     if (loop_count > 1) {
         for (int il = n_phys; il < (int) hparams.n_layer(); ++il) {
-            layers[il] = layers[layer_phys(il)];
+            const int p = layer_phys(il);
+            layers[il] = layers[p];
+            const int j = p - (int) loop_start;          // every virtual slot belongs to a pass k > 0
+            if (j >= 0 && j < (int) loop_gate_inp2.size() && loop_gate_inp2[j] != nullptr) {
+                layers[il].ffn_gate_inp    = loop_gate_inp2[j];
+                layers[il].ffn_exp_probs_b = loop_exp_probs_b2[j];
+            }
         }
     }
 }
@@ -209,6 +215,18 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
             const int64_t rdim = (int64_t) reenter_dim;
             loop_reenter_down = create_tensor(tn(LLM_TENSOR_LOOP_REENTER_DOWN, "weight"), { n_embd, rdim }, TENSOR_NOT_REQUIRED);
             loop_reenter_up   = create_tensor(tn(LLM_TENSOR_LOOP_REENTER_UP,   "weight"), { rdim, n_embd }, TENSOR_NOT_REQUIRED);
+        }
+        loop_inj_gate = create_tensor(tn(LLM_TENSOR_LOOP_INJ_GATE, "weight"), { n_embd, (int64_t) loop_count }, TENSOR_NOT_REQUIRED);
+        const int band_len = (int) (loop_end - loop_start);
+        loop_gate_inp2.assign(band_len, nullptr);
+        loop_exp_probs_b2.assign(band_len, nullptr);
+        for (int j = 0; j < band_len; ++j) {
+            const int p = (int) loop_start + j;
+            loop_gate_inp2[j]    = create_tensor(tn(LLM_TENSOR_LOOP_GATE_INP2,    "weight", p), { n_embd, n_expert }, TENSOR_NOT_REQUIRED);
+            loop_exp_probs_b2[j] = create_tensor(tn(LLM_TENSOR_LOOP_EXP_PROBS_B2, "bias",   p), { n_expert },         TENSOR_NOT_REQUIRED);
+            if ((loop_gate_inp2[j] == nullptr) != (loop_exp_probs_b2[j] == nullptr)) {
+                throw std::runtime_error(format("bailingmoe3: layer %d has only one of loop_gate_inp2 / loop_exp_probs_b2", p));
+            }
         }
     }
 }
@@ -431,6 +449,7 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
             run_layer(il, il, false);
         }
         const int band_len = (int) (m.loop_end - m.loop_start);
+        ggml_tensor * x0 = inpL;                         // band input before pass_emb[0] (input re-injection source)
         for (uint32_t k = 0; k < m.loop_count; ++k) {
             if (m.loop_pass_emb) {
                 ggml_tensor * pemb = ggml_view_1d(ctx0, m.loop_pass_emb, n_embd,
@@ -442,6 +461,10 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
                 ggml_tensor * delta = ggml_mul_mat(ctx0, m.loop_reenter_up,
                         ggml_silu(ctx0, ggml_mul_mat(ctx0, m.loop_reenter_down, rn)));
                 inpL = ggml_add(ctx0, inpL, delta);
+            }
+            if (k > 0 && m.loop_inj_gate) {
+                ggml_tensor * g = ggml_view_1d(ctx0, m.loop_inj_gate, n_embd, (size_t) k * m.loop_inj_gate->nb[1]);
+                inpL = ggml_add(ctx0, inpL, ggml_mul(ctx0, x0, g));
             }
             for (int ip = (int) m.loop_start; ip < (int) m.loop_end; ++ip) {
                 const int il = k == 0 ? ip : m.n_phys + (int) (k - 1) * band_len + (ip - (int) m.loop_start);

@@ -2216,6 +2216,9 @@ struct llama_model_bailingmoe3 : public llama_model_base {
     ggml_tensor * loop_reenter_norm = nullptr;
     ggml_tensor * loop_reenter_down = nullptr;
     ggml_tensor * loop_reenter_up   = nullptr;
+    ggml_tensor * loop_inj_gate     = nullptr;   // [n_embd, loop_count]: pass k>0 adds inj_gate[k] * x0 (band input)
+    std::vector<ggml_tensor *> loop_gate_inp2;      // per band layer: router used by passes k>0 (nullptr = pass-1 router)
+    std::vector<ggml_tensor *> loop_exp_probs_b2;
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
