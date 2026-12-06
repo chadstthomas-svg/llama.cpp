@@ -1120,6 +1120,13 @@ struct llm_graph_amax_src1 {
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
 };
 
+// what build_kv_center leaves for the attention output
+struct llm_kv_post {
+    ggml_tensor * mu_v = nullptr; // [D*n_head_q] V mean to add back
+    ggml_tensor * b_v  = nullptr; // [D, D, n_head_kv] V basis transposed (grouped TurboQuant V cache)
+    ggml_tensor * s_v  = nullptr; // [D, 1, n_head_q] V component scales
+};
+
 struct llm_graph_context {
     const llama_model & model;
 
@@ -1359,6 +1366,19 @@ struct llm_graph_context {
     //
     // attention
     //
+
+    // before the cache: K/V mean centering (env LLAMA_KV_MEANS) and, for grouped TurboQuant cache halves, the move of
+    //   K and Q / V into the calibrated basis (env LLAMA_KV_BASIS); build_kv_post undoes it on the attention output
+    llm_kv_post build_kv_center(
+            ggml_tensor *& q_cur,
+            ggml_tensor *& k_cur,
+            ggml_tensor *& v_cur,
+            ggml_tensor *  sinks,
+            ggml_type      type_k,
+            ggml_type      type_v,
+            int            il) const;
+
+    ggml_tensor * build_kv_post(ggml_tensor * cur, const llm_kv_post & post) const;
 
     ggml_tensor * build_attn_mha(
             ggml_tensor * q,       // [n_embd_head_q, n_head_q, n_tokens]

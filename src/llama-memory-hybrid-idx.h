@@ -109,6 +109,15 @@ public:
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
+    // The pooled-key mirror (LLAMA_QSA_IDX_HOST=1 with one sequence): the indexer cache lives in host memory, and each
+    // QSA layer keeps the pooled keys on its device, one row per pool in scoring order (row k = the k-th pool of the
+    // sequence), which the indexer reads in place. A pool is written into the mirror whenever it is (re-)pooled, which
+    // every edit or restore triggers for the pools it affects, so the rows of the live pools are always current.
+    // nullptr when off. The last mirror_slack rows take the writes of the padded new-pool entries.
+    ggml_tensor * get_kpool_mirror(int32_t il) const;
+    int64_t       get_kpool_mirror_slack() const { return mirror_slack; }
+    int64_t       get_kpool_mirror_rows () const { return mirror_rows; }
+
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
@@ -123,6 +132,12 @@ private:
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
 
+    // see get_kpool_mirror
+    llama_memory_bufs          mirror_bufs;
+    std::vector<ggml_tensor *> mirror_k;
+    int64_t                    mirror_slack = 0;
+    int64_t                    mirror_rows  = 0;
+
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
 
@@ -132,6 +147,10 @@ private:
     stale_pos_t mem_idx_stale = stale_pos_clean();
 };
 
+// Blocks re-pooled per graph chunk (env LLAMA_QSA_REPOOL_CHUNK, default 32768). A sequence edit near the start re-pools every
+// block of the context: in one piece its gather of raw keys would size the compute buffer by the context (512 B per cell).
+int64_t llama_kpool_repool_chunk();
+
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
 public:
     class kpool_access {
@@ -139,6 +158,14 @@ public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        // the pooled keys of n_pool pools whose rep cells are c0, c0 + step, ...: a view, no copy [n_embd, 1, n_pool]
+        ggml_tensor * view_pooled(int64_t c0, int64_t step, int64_t n_pool) const;
+
+        // the device mirror of the pooled keys in scoring order, see llama_memory_hybrid_idx::get_kpool_mirror
+        bool          has_mirror() const { return mirror != nullptr; }
+        ggml_tensor * scatter_mirror(ggml_tensor * values, ggml_tensor * ords) const;
+        // [n_embd, 1, n_pool]; after: the last scatter_mirror result, so the read depends on the writes
+        ggml_tensor * view_mirror(int64_t n_pool, ggml_tensor * after) const;
 
     private:
         friend class llama_memory_hybrid_idx_context;
@@ -148,6 +175,9 @@ public:
         ggml_context * ctx;
         ggml_tensor  * key_gate;
         ggml_tensor  * pooled;
+        ggml_tensor  * k;
+        int64_t        n_embd;
+        ggml_tensor  * mirror = nullptr;
     };
 
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
@@ -193,12 +223,17 @@ public:
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    int64_t  get_kpool_c0   () const; // First rep cell when the scored pools' reps step by kpool (padding included), else -1.
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
+    bool has_kpool_mirror() const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
-    // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
+    // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time,
+    //   chunk-major: each run of llama_kpool_repool_chunk() pools holds its 4 sections, so a chunk is one contiguous view
+    // new_pool_ord (I64 [n_new], with the mirror): the mirror row of each new pool
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
+                         ggml_tensor * new_pool_ord = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

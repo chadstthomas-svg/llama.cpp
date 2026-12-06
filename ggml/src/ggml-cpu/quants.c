@@ -121,6 +121,34 @@ void quantize_row_tq2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, 
     quantize_row_tq2_0_ref(x, y, k);
 }
 
+void quantize_row_tbq3_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+    assert(k % QK_K == 0);
+    block_tbq3_0 * GGML_RESTRICT y = vy;
+    quantize_row_tbq3_0_ref(x, y, k);
+}
+
+void quantize_row_tbq4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+    assert(k % QK_K == 0);
+    block_tbq4_0 * GGML_RESTRICT y = vy;
+    quantize_row_tbq4_0_ref(x, y, k);
+}
+
+void quantize_row_tbq2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+    quantize_row_tbq2_0_ref(x, (block_tbq2_0 *) vy, k);
+}
+
+void quantize_row_tbq1_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+    quantize_row_tbq1_0_ref(x, (block_tbq1_0 *) vy, k);
+}
+
+void quantize_row_tbqg1_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+    quantize_row_tbqg1_0_ref(x, (block_tbqg1_0 *) vy, k);
+}
+
+void quantize_row_tbqg2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+    quantize_row_tbqg2_0_ref(x, (block_tbqg2_0 *) vy, k);
+}
+
 //===================================== Q8_K ==============================================
 
 void quantize_row_q8_K_generic(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
@@ -609,6 +637,83 @@ void ggml_vec_dot_tq2_0_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
 
     *s = sumf;
 }
+
+// TurboQuant vec_dot falls back to dequantize-then-dot on CPU.
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_THREADS__)
+#define TURBOQ_VD_TL _Thread_local
+#elif defined(__GNUC__) || defined(__clang__)
+#define TURBOQ_VD_TL __thread
+#elif defined(_MSC_VER)
+#define TURBOQ_VD_TL __declspec(thread)
+#else
+#define TURBOQ_VD_TL
+#endif
+
+static TURBOQ_VD_TL float * tbq_vd_buf = NULL;
+static TURBOQ_VD_TL int64_t tbq_vd_buf_size = 0;
+
+static float * tbq_vd_get_scratch(int64_t n) {
+    if (n > tbq_vd_buf_size) {
+        free(tbq_vd_buf);
+        tbq_vd_buf = (float *)malloc(n * sizeof(float));
+        tbq_vd_buf_size = n;
+    }
+    return tbq_vd_buf;
+}
+
+void ggml_vec_dot_tbq3_0_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    float * tmp = tbq_vd_get_scratch(n);
+    dequantize_row_tbq3_0((const block_tbq3_0 *)vx, tmp, n);
+
+    const block_q8_K * GGML_RESTRICT y = vy;
+    const int nb = n / QK_K;
+
+    float sumf = 0.0f;
+    int64_t idx = 0;
+    for (int i = 0; i < nb; i++) {
+        const float d = y[i].d;
+        for (int j = 0; j < QK_K; j++) {
+            sumf += tmp[idx] * (d * y[i].qs[j]);
+            idx++;
+        }
+    }
+
+    *s = sumf;
+}
+
+void ggml_vec_dot_tbq4_0_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    float * tmp = tbq_vd_get_scratch(n);
+    dequantize_row_tbq4_0((const block_tbq4_0 *)vx, tmp, n);
+
+    const block_q8_K * GGML_RESTRICT y = vy;
+    const int nb = n / QK_K;
+
+    float sumf = 0.0f;
+    int64_t idx = 0;
+    for (int i = 0; i < nb; i++) {
+        const float d = y[i].d;
+        for (int j = 0; j < QK_K; j++) {
+            sumf += tmp[idx] * (d * y[i].qs[j]);
+            idx++;
+        }
+    }
+
+    *s = sumf;
+}
+
 
 void ggml_vec_dot_q2_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
@@ -1385,3 +1490,23 @@ void quantize_row_iq4_xs(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, 
     assert(k % QK_K == 0);
     quantize_iq4_xs(x, y, 1, k, NULL);
 }
+
+// TurboQuant rows against an F32 vector: dequantize (rotating back) and dot. F32 instead of Q8_K so that rows of
+// 128 values (one TBQ block, half a Q8_K block) work too.
+#define TBQ_VEC_DOT_F32(name, block_t, dequant)                                                                       \
+void name(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) { \
+    assert(nrc == 1);                                                                                                 \
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);                                                                  \
+    float * tmp = tbq_vd_get_scratch(n);                                                                              \
+    dequant((const block_t *) vx, tmp, n);                                                                            \
+    ggml_vec_dot_f32(n, s, 0, tmp, 0, (const float *) vy, 0, 1);                                                      \
+}
+
+TBQ_VEC_DOT_F32(ggml_vec_dot_tbq1_0_f32, block_tbq1_0, dequantize_row_tbq1_0)
+TBQ_VEC_DOT_F32(ggml_vec_dot_tbq2_0_f32, block_tbq2_0, dequantize_row_tbq2_0)
+TBQ_VEC_DOT_F32(ggml_vec_dot_tbqg1_0_f32, block_tbqg1_0, dequantize_row_tbqg1_0)
+TBQ_VEC_DOT_F32(ggml_vec_dot_tbqg2_0_f32, block_tbqg2_0, dequantize_row_tbqg2_0)
+TBQ_VEC_DOT_F32(ggml_vec_dot_tbq3_0_f32, block_tbq3_0, dequantize_row_tbq3_0)
+TBQ_VEC_DOT_F32(ggml_vec_dot_tbq4_0_f32, block_tbq4_0, dequantize_row_tbq4_0)
+
+#undef TBQ_VEC_DOT_F32

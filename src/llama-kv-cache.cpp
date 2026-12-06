@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -218,6 +219,26 @@ llama_kv_cache::llama_kv_cache(
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
+
+            // LLAMA_KV_HOST=1: the attention cache in host memory the device reads in place, for sparse attention at a
+            // context beyond VRAM (each query reads its selected cells over the bus). LLAMA_QSA_IDX_HOST=1: the same for
+            // the k-pool indexer cache, whose pooled keys the indexer then scans from a VRAM mirror (see
+            // llama_memory_hybrid_idx). Other side caches stay on the device.
+            static const bool kv_host  = [] { const char * e = getenv("LLAMA_KV_HOST");      return e != nullptr && atoi(e) != 0; }();
+            static const bool idx_host = [] { const char * e = getenv("LLAMA_QSA_IDX_HOST"); return e != nullptr && atoi(e) != 0; }();
+            const bool to_host = name_tag[0] == '\0' ? kv_host && !is_indexer : idx_host && strcmp(name_tag, "idx_") == 0;
+            if (to_host) {
+                typedef ggml_backend_buffer_type_t (*mapped_buft_t)(ggml_backend_dev_t dev);
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                auto * fn = reg ? (mapped_buft_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_mapped_buffer_type") : nullptr;
+                ggml_backend_buffer_type_t mapped = fn ? fn(dev) : nullptr;
+                if (mapped) {
+                    buft = mapped;
+                    dev_name = ggml_backend_buft_name(mapped);
+                } else {
+                    LLAMA_LOG_WARN("%s: LLAMA_KV_HOST: %s cannot read host memory in place, the cache stays on it\n", __func__, dev_name);
+                }
+            }
         }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
@@ -308,8 +329,12 @@ llama_kv_cache::llama_kv_cache(
                     model.attn_rot ? "LLAMA_ATTN_ROT_DISABLE" : "llama_model_set_attn_rot");
         }
 
+        // grouped TurboQuant caches hold components in a calibrated order (LLAMA_KV_BASIS); a Hadamard would mix them
+        const bool tbqg_k = type_k == GGML_TYPE_TBQG1_0 || type_k == GGML_TYPE_TBQG2_0;
+        const bool tbqg_v = type_v == GGML_TYPE_TBQG1_0 || type_v == GGML_TYPE_TBQG2_0;
+
         bool attn_rot_k =
-            !attn_rot_disable &&
+            !attn_rot_disable && !tbqg_k &&
             n_embd_head_k_all > 0 &&
             ggml_is_quantized(type_k) &&
             hparams.n_embd_head_k() % 64 == 0;
@@ -320,7 +345,7 @@ llama_kv_cache::llama_kv_cache(
         }
 
         const bool attn_rot_v =
-            !attn_rot_disable &&
+            !attn_rot_disable && !tbqg_v &&
             n_embd_head_v_all > 0 &&
             ggml_is_quantized(type_v) &&
             hparams.n_embd_head_v() % 64 == 0;

@@ -2,6 +2,7 @@
 #include "cp-async.cuh"
 #include "mma.cuh"
 #include "fattn-common.cuh"
+#include "fattn-mma-tbq-load.cuh"
 
 using namespace ggml_cuda_mma;
 
@@ -2111,6 +2112,13 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 
     const size_t nbytes_shared_KV = nstages <= 1 ? nbytes_shared_KV_1stage : nbytes_shared_KV_2stage;
 
+    // the TBQ tile loader decodes whole rows: one K and one V batch must span the head
+    constexpr bool raw_K = ggml_cuda_fattn_kv_is_tbq(type_K);
+    constexpr bool raw_V = ggml_cuda_fattn_kv_is_tbq(type_V);
+    if (raw_K || raw_V) {
+        GGML_ASSERT(nbatch_K2 == DKQ/2 && nbatch_V2 == DV/2);
+    }
+
     const size_t nbytes_shared_total = std::max(nbytes_shared_combine, Q_in_reg ?
         std::max(nbytes_shared_Q,  nbytes_shared_KV + nbytes_shared_mask) :
                  nbytes_shared_Q + nbytes_shared_KV + nbytes_shared_mask);
@@ -2175,7 +2183,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 
     const bool async_kv_preload = nstages == 2 && !use_sparse;
     launch_fattn<DV, ncols1, ncols2, T_K, T_V>
-        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse, warp_size_host, async_kv_preload);
+        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, !raw_K, !raw_V, true, use_sparse, warp_size_host, async_kv_preload);
 }
 
 
@@ -2254,3 +2262,45 @@ extern DECL_FATTN_MMA_F16_CASE(576, 512,  8,  4, GGML_TYPE_F16, GGML_TYPE_F16);
 extern DECL_FATTN_MMA_F16_CASE(576, 512, 16,  4, GGML_TYPE_F16, GGML_TYPE_F16);
 extern DECL_FATTN_MMA_F16_CASE(576, 512,  1, 32, GGML_TYPE_F16, GGML_TYPE_F16);
 extern DECL_FATTN_MMA_F16_CASE(576, 512,  2, 32, GGML_TYPE_F16, GGML_TYPE_F16);
+
+// TurboQuant K/V: head sizes 128 and 256, the (ncols1, ncols2) pairs ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1 picks
+#define DECL_FATTN_MMA_TBQ_CASES(D, tK, tV)                                                                    \
+    extern DECL_FATTN_MMA_F16_CASE(D, D,  8, 1, tK, tV); extern DECL_FATTN_MMA_F16_CASE(D, D, 16, 1, tK, tV);  \
+    extern DECL_FATTN_MMA_F16_CASE(D, D, 32, 1, tK, tV); extern DECL_FATTN_MMA_F16_CASE(D, D, 64, 1, tK, tV);  \
+    extern DECL_FATTN_MMA_F16_CASE(D, D,  4, 2, tK, tV); extern DECL_FATTN_MMA_F16_CASE(D, D,  8, 2, tK, tV);  \
+    extern DECL_FATTN_MMA_F16_CASE(D, D, 16, 2, tK, tV); extern DECL_FATTN_MMA_F16_CASE(D, D, 32, 2, tK, tV);  \
+    extern DECL_FATTN_MMA_F16_CASE(D, D,  2, 4, tK, tV); extern DECL_FATTN_MMA_F16_CASE(D, D,  4, 4, tK, tV);  \
+    extern DECL_FATTN_MMA_F16_CASE(D, D,  8, 4, tK, tV); extern DECL_FATTN_MMA_F16_CASE(D, D, 16, 4, tK, tV);  \
+    extern DECL_FATTN_MMA_F16_CASE(D, D,  1, 8, tK, tV); extern DECL_FATTN_MMA_F16_CASE(D, D,  2, 8, tK, tV);  \
+    extern DECL_FATTN_MMA_F16_CASE(D, D,  4, 8, tK, tV); extern DECL_FATTN_MMA_F16_CASE(D, D,  8, 8, tK, tV);  \
+
+// K/V pairs allowed by ggml_cuda_fattn_tbq_pair: both TurboQuant, K at no more bits than V
+DECL_FATTN_MMA_TBQ_CASES(128, GGML_TYPE_TBQ1_0, GGML_TYPE_TBQ1_0)
+DECL_FATTN_MMA_TBQ_CASES(256, GGML_TYPE_TBQ1_0, GGML_TYPE_TBQ1_0)
+DECL_FATTN_MMA_TBQ_CASES(128, GGML_TYPE_TBQ1_0, GGML_TYPE_TBQ2_0)
+DECL_FATTN_MMA_TBQ_CASES(256, GGML_TYPE_TBQ1_0, GGML_TYPE_TBQ2_0)
+DECL_FATTN_MMA_TBQ_CASES(128, GGML_TYPE_TBQ1_0, GGML_TYPE_TBQ3_0)
+DECL_FATTN_MMA_TBQ_CASES(256, GGML_TYPE_TBQ1_0, GGML_TYPE_TBQ3_0)
+DECL_FATTN_MMA_TBQ_CASES(128, GGML_TYPE_TBQ1_0, GGML_TYPE_TBQ4_0)
+DECL_FATTN_MMA_TBQ_CASES(256, GGML_TYPE_TBQ1_0, GGML_TYPE_TBQ4_0)
+DECL_FATTN_MMA_TBQ_CASES(128, GGML_TYPE_TBQ2_0, GGML_TYPE_TBQ2_0)
+DECL_FATTN_MMA_TBQ_CASES(256, GGML_TYPE_TBQ2_0, GGML_TYPE_TBQ2_0)
+DECL_FATTN_MMA_TBQ_CASES(128, GGML_TYPE_TBQ2_0, GGML_TYPE_TBQ3_0)
+DECL_FATTN_MMA_TBQ_CASES(256, GGML_TYPE_TBQ2_0, GGML_TYPE_TBQ3_0)
+DECL_FATTN_MMA_TBQ_CASES(128, GGML_TYPE_TBQ2_0, GGML_TYPE_TBQ4_0)
+DECL_FATTN_MMA_TBQ_CASES(256, GGML_TYPE_TBQ2_0, GGML_TYPE_TBQ4_0)
+DECL_FATTN_MMA_TBQ_CASES(128, GGML_TYPE_TBQ3_0, GGML_TYPE_TBQ3_0)
+DECL_FATTN_MMA_TBQ_CASES(256, GGML_TYPE_TBQ3_0, GGML_TYPE_TBQ3_0)
+DECL_FATTN_MMA_TBQ_CASES(128, GGML_TYPE_TBQ3_0, GGML_TYPE_TBQ4_0)
+DECL_FATTN_MMA_TBQ_CASES(256, GGML_TYPE_TBQ3_0, GGML_TYPE_TBQ4_0)
+DECL_FATTN_MMA_TBQ_CASES(128, GGML_TYPE_TBQ4_0, GGML_TYPE_TBQ4_0)
+DECL_FATTN_MMA_TBQ_CASES(256, GGML_TYPE_TBQ4_0, GGML_TYPE_TBQ4_0)
+// grouped TurboQuant K (head size 256)
+DECL_FATTN_MMA_TBQ_CASES(256, GGML_TYPE_TBQG1_0, GGML_TYPE_TBQ1_0)
+DECL_FATTN_MMA_TBQ_CASES(256, GGML_TYPE_TBQG1_0, GGML_TYPE_TBQ2_0)
+DECL_FATTN_MMA_TBQ_CASES(256, GGML_TYPE_TBQG1_0, GGML_TYPE_TBQ3_0)
+DECL_FATTN_MMA_TBQ_CASES(256, GGML_TYPE_TBQG1_0, GGML_TYPE_TBQ4_0)
+DECL_FATTN_MMA_TBQ_CASES(256, GGML_TYPE_TBQG1_0, GGML_TYPE_TBQG1_0)
+DECL_FATTN_MMA_TBQ_CASES(256, GGML_TYPE_TBQG2_0, GGML_TYPE_TBQ2_0)
+DECL_FATTN_MMA_TBQ_CASES(256, GGML_TYPE_TBQG2_0, GGML_TYPE_TBQ3_0)
+DECL_FATTN_MMA_TBQ_CASES(256, GGML_TYPE_TBQG2_0, GGML_TYPE_TBQ4_0)

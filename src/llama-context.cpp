@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -3067,6 +3068,29 @@ ggml_cgraph * llama_context::graph_reserve(
 
     this->n_input_tensors = llama_graph_n_input_tensors(gf);
     this->n_outputs = save_n_outputs;
+
+    // debug (env LLAMA_GRAPH_BIG_MIB=n): list the graph tensors of at least n MiB, to see what sizes the compute buffer
+    if (const char * big = getenv("LLAMA_GRAPH_BIG_MIB"); big != nullptr && gf != nullptr) {
+        const size_t lim = (size_t) atoll(big) << 20;
+        auto show = [&](const ggml_tensor * t, const char * what) {
+            if (ggml_nbytes(t) >= lim) {
+                LLAMA_LOG_INFO("%s: %s %8.1f MiB %-24s %-12s %s [%lld, %lld, %lld, %lld]%s\n", __func__, what, ggml_nbytes(t)/1048576.0,
+                        t->name, ggml_op_desc(t), ggml_type_name(t->type), (long long) t->ne[0], (long long) t->ne[1],
+                        (long long) t->ne[2], (long long) t->ne[3], t->view_src ? " (view)" : "");
+            }
+        };
+        // graph inputs (sources without an op and without a buffer yet), then the computed tensors
+        std::set<const ggml_tensor *> seen;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            const ggml_tensor * t = ggml_graph_node(gf, i);
+            for (const ggml_tensor * src : t->src) {
+                if (src && src->op == GGML_OP_NONE && src->buffer == nullptr && !src->view_src && seen.insert(src).second) {
+                    show(src, "input");
+                }
+            }
+            show(t, "node ");
+        }
+    }
 
     // let devices preprocess the graph (e.g. remote devices prefetch supports_op results)
     for (auto & backend : backends) {

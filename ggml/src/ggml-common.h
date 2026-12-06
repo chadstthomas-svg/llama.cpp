@@ -287,6 +287,97 @@ typedef struct {
 } block_tq2_0;
 static_assert(sizeof(block_tq2_0) == sizeof(ggml_half) + QK_K / 4, "wrong tq2_0 block size/padding");
 
+// TurboQuant blocks
+
+// 3.0625 bpw (128-element blocks, FWHT rotation, 3-bit PolarQuant)
+#define QK_TBQ3 128
+typedef struct {
+    ggml_half d;
+    uint8_t qs[QK_TBQ3 * 3 / 8]; // 48 bytes
+} block_tbq3_0;
+static_assert(sizeof(block_tbq3_0) == sizeof(ggml_half) + QK_TBQ3 * 3 / 8, "wrong tbq3_0 block size/padding");
+
+// 4.125 bpw (128-element blocks, FWHT rotation, 4-bit PolarQuant)
+#define QK_TBQ4 128
+typedef struct {
+    ggml_half d;
+    uint8_t qs[QK_TBQ4 / 2];
+} block_tbq4_0;
+static_assert(sizeof(block_tbq4_0) == sizeof(ggml_half) + QK_TBQ4 / 2, "wrong tbq4_0 block size/padding");
+
+// 2.125 bpw (128-element blocks, TBQ3_0 rotation, 4-level codebook; value j at bits 2*(j%4) of qs[j/4])
+#define QK_TBQ2 128
+typedef struct {
+    ggml_half d;
+    uint8_t qs[QK_TBQ2 / 4];
+} block_tbq2_0;
+static_assert(sizeof(block_tbq2_0) == sizeof(ggml_half) + QK_TBQ2 / 4, "wrong tbq2_0 block size/padding");
+
+// 1.125 bpw (128-element blocks, TBQ3_0 rotation, sign codes; value j at bit j%8 of qs[j/8])
+#define QK_TBQ1 128
+typedef struct {
+    ggml_half d;
+    uint8_t qs[QK_TBQ1 / 8];
+} block_tbq1_0;
+static_assert(sizeof(block_tbq1_0) == sizeof(ggml_half) + QK_TBQ1 / 8, "wrong tbq1_0 block size/padding");
+
+// Grouped TurboQuant: one 256-value head vector that the graph has already moved into a calibrated per-head basis
+// (llama.cpp LLAMA_KV_BASIS): components sorted by variance into groups, each group randomly rotated and scaled to unit
+// variance. The cache stores d = rms of the 256 values and, per 8-value chunk, codes of a fixed width: 4-bit chunks
+// first, then 3-, 2- and 1-bit chunks; the remaining chunks are dropped (0). A w-bit code is (sign << (w-1)) | m,
+// sign 1 = positive, m = magnitude index into a Lloyd-Max codebook for N(0,1) scaled by 1/sqrt(1 - distortion), so a
+// group keeps its energy on average. Codes of a chunk are packed little-endian over w bytes, value i at bits w*i.
+#define QK_TBQG 256
+// chunks per width (4, 3, 2, 1 bits); TBQG1: 8/24/40/72 values = 256 bits, 112 dropped; TBQG2: 24/48/96/80, 8 dropped
+#define TBQG1_N4 1
+#define TBQG1_N3 3
+#define TBQG1_N2 5
+#define TBQG1_N1 9
+#define TBQG2_N4 3
+#define TBQG2_N3 6
+#define TBQG2_N2 12
+#define TBQG2_N1 10
+typedef struct {
+    ggml_half d;
+    uint8_t qs[4*TBQG1_N4 + 3*TBQG1_N3 + 2*TBQG1_N2 + TBQG1_N1];
+} block_tbqg1_0;
+static_assert(sizeof(block_tbqg1_0) == sizeof(ggml_half) + QK_TBQG / 8, "wrong tbqg1_0 block size/padding");
+typedef struct {
+    ggml_half d;
+    uint8_t qs[4*TBQG2_N4 + 3*TBQG2_N3 + 2*TBQG2_N2 + TBQG2_N1];
+} block_tbqg2_0;
+static_assert(sizeof(block_tbqg2_0) == sizeof(ggml_half) + QK_TBQG / 4, "wrong tbqg2_0 block size/padding");
+
+// PlanarQuant 3-bit: 2D Givens rotation + 2-bit scalar + 1-bit QJL
+// 50 bytes per 128 values = 3.125 bits/value
+#define QK_PLANAR3 128
+typedef struct {
+    ggml_half d;                      //  2 bytes: group norm (fp16)
+    uint8_t   qs[QK_PLANAR3 / 4];     // 32 bytes: 2-bit indices (4 per byte)
+    uint8_t   signs[QK_PLANAR3 / 8];  // 16 bytes: 1-bit signs
+} block_planar3_0;                     // 50 bytes total
+static_assert(sizeof(block_planar3_0) == sizeof(ggml_half) + QK_PLANAR3/4 + QK_PLANAR3/8, "wrong planar3_0 block size/padding");
+
+// IsoQuant 3-bit: quaternion 4D rotation + 2-bit scalar + 1-bit QJL
+// Same block layout as PlanarQuant 3-bit
+#define QK_ISO3 128
+typedef struct {
+    ggml_half d;
+    uint8_t   qs[QK_ISO3 / 4];
+    uint8_t   signs[QK_ISO3 / 8];
+} block_iso3_0;
+static_assert(sizeof(block_iso3_0) == sizeof(ggml_half) + QK_ISO3/4 + QK_ISO3/8, "wrong iso3_0 block size/padding");
+
+// PlanarQuant 4-bit: 2D Givens rotation + 4-bit nibble-packed
+// Reuses block_tbq4_0 layout (66 bytes: 2 norm + 64 qs)
+#define QK_PLANAR4 128
+typedef block_tbq4_0 block_planar4_0;
+
+// IsoQuant 4-bit: quaternion 4D rotation + 4-bit nibble-packed
+// Reuses block_tbq4_0 layout
+#define QK_ISO4 128
+typedef block_tbq4_0 block_iso4_0;
+
 //
 // Super-block quantization structures
 //
@@ -1909,3 +2000,4 @@ GGML_TABLE_END()
 
 #endif // GGML_COMMON_IMPL
 #endif // GGML_COMMON_IMPL
+

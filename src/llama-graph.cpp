@@ -1,5 +1,8 @@
 #include "llama-graph.h"
 
+#include <map>
+#include <tuple>
+
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -3219,6 +3222,35 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     // q_absorbed where nb[3] != ne[2]*nb[2], so using nb[3] read another head's queries for streams s >= 1.
     q = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2]/n_stream, n_stream, q->nb[1], q->nb[2], q->nb[2]*(q->ne[2]/n_stream), 0);
 
+    // rotated KV caches (TurboQuant, RotorQuant) hold values in a rotated domain. Flash attention reads TBQ1_0..TBQ4_0
+    // as they are for the K/V pairs the CUDA kernel has, head size 128 or 256 (with kv_rows too): the kernel rotates Q
+    // and the output. In every other case they are dequantized (rotated back) here.
+    if (ggml_is_rotated_kv_type(k->type) || ggml_is_rotated_kv_type(v->type)) {
+        const bool fa    = cparams.flash_attn && (!bias || bias_idxs);
+        // same rule as ggml_cuda_fattn_tbq_pair / _head_ok: K at no more bits than V, a grouped V only with the same K,
+        // head size 256 for grouped types (128 or 256 otherwise)
+        auto tbq_bits = [](ggml_type t) {
+            return t == GGML_TYPE_TBQ1_0 || t == GGML_TYPE_TBQG1_0 ? 1 : t == GGML_TYPE_TBQ2_0 || t == GGML_TYPE_TBQG2_0 ? 2 :
+                   t == GGML_TYPE_TBQ3_0 ? 3 : t == GGML_TYPE_TBQ4_0 ? 4 : 0;
+        };
+        const bool gk    = k->type == GGML_TYPE_TBQG1_0 || k->type == GGML_TYPE_TBQG2_0;
+        const bool gv    = v->type == GGML_TYPE_TBQG1_0 || v->type == GGML_TYPE_TBQG2_0;
+        const bool tbq   = tbq_bits(k->type) && tbq_bits(v->type) && tbq_bits(k->type) <= tbq_bits(v->type) &&
+            (!gv || v->type == k->type) && v->type != GGML_TYPE_TBQG2_0;
+        const bool fused = fa && tbq && !v_trans && !k_scale && !v_scale &&
+            (k->ne[0] == 256 || (k->ne[0] == 128 && !gk && !gv)) && v->ne[0] == k->ne[0];
+        if (!fused) {
+            if (ggml_is_rotated_kv_type(k->type)) {
+                k = ggml_cast(ctx0, k, GGML_TYPE_F32);
+                cb(k, "k_dequant", il);
+            }
+            if (ggml_is_rotated_kv_type(v->type)) {
+                v = ggml_cast(ctx0, v, GGML_TYPE_F32);
+                cb(v, "v_dequant", il);
+            }
+        }
+    }
+
     q = ggml_permute(ctx0, q, 0, 2, 1, 3);
     k = ggml_permute(ctx0, k, 0, 2, 1, 3);
     v = ggml_permute(ctx0, v, 0, 2, 1, 3);
@@ -3507,6 +3539,364 @@ static void build_attn_scale_kv_inputs(
     }
 }
 
+// Experiment (LLAMA_KV_MEANS=<file>, LLAMA_KV_MEANS_WHICH=k|v|kv, default kv): subtract a per-layer, per-KV-head mean
+// from K and V before they reach the cache and add the V mean back to the attention output. Exact for softmax attention
+// without sinks: a constant key shifts all logits of a query by the same amount, and a query's weights sum to 1. A
+// quantized cache then carries only K - mu_K and V - mu_V. File: records {int32 il, int32 D, int32 H, float mu_k[H*D],
+// float mu_v[H*D]} (written by the kv_mean_stat tool).
+namespace {
+struct kv_means_t {
+    bool k = true, v = true;
+    std::map<int, std::pair<std::vector<float>, std::vector<float>>> mu;
+    int D = 0, H = 0;
+};
+
+const kv_means_t * kv_means() {
+    static const kv_means_t * m = []() -> const kv_means_t * {
+        const char * path = getenv("LLAMA_KV_MEANS");
+        if (path == nullptr) {
+            return nullptr;
+        }
+        FILE * f = fopen(path, "rb");
+        if (f == nullptr) {
+            LLAMA_LOG_ERROR("%s: cannot open %s\n", __func__, path);
+            return nullptr;
+        }
+        auto * r = new kv_means_t;
+        const char * which = getenv("LLAMA_KV_MEANS_WHICH");
+        if (which != nullptr) {
+            r->k = strchr(which, 'k') != nullptr;
+            r->v = strchr(which, 'v') != nullptr;
+        }
+        int32_t hdr[3];
+        while (fread(hdr, sizeof(int32_t), 3, f) == 3) {
+            r->D = hdr[1];
+            r->H = hdr[2];
+            std::vector<float> k((size_t) hdr[1]*hdr[2]), v((size_t) hdr[1]*hdr[2]);
+            if (fread(k.data(), sizeof(float), k.size(), f) != k.size() || fread(v.data(), sizeof(float), v.size(), f) != v.size()) {
+                break;
+            }
+            r->mu[hdr[0]] = {std::move(k), std::move(v)};
+        }
+        fclose(f);
+        LLAMA_LOG_INFO("%s: K/V means for %zu layers from %s (centering %s%s)\n", __func__, r->mu.size(), path, r->k ? "K" : "", r->v ? "V" : "");
+        return r;
+    }();
+    return m;
+}
+
+class llm_graph_input_kv_mean : public llm_graph_input_i {
+public:
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_UNUSED(ubatch);
+        ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+    }
+    bool can_reuse(const llm_graph_params & params) override {
+        GGML_UNUSED(params);
+        return true;
+    }
+    ggml_tensor * t = nullptr;
+    std::vector<float> data;
+};
+} // namespace
+
+// Experiment (LLAMA_KV_FAKEQ=<file>, f16 cache): quantize K/V in a calibrated per-head eigenbasis with per-component bit
+// allocation, then store the reconstruction, to measure what a transform-coded cache would cost in KLD before writing
+// kernels for it. x^ = mu + B * (sigma * g * sgn(z) * sum_j w_j * step(|z| - t_j)), z = (A (x - mu)) / sigma / g, where
+// A = eigenvectors as rows, B = A^T, g = per-token rms of z (LLAMA_KV_FAKEQ_NORM=1, else 1). File (gen_fakeq.py): records
+// {int32 il, D, H, kind (0 K, 1 V)} then float mu[H][D], A[H][D][D], B[H][D][D], inv_sigma[H][D], sigma[H][D],
+// t[8][H][D], w[8][H][D] (t = 1e30 and w = 0 for levels a component does not use).
+namespace {
+struct kv_fakeq_rec {
+    int D = 0, H = 0;
+    std::vector<float> mu, A, B, isg, sg, t, w;
+};
+struct kv_fakeq_t {
+    bool norm = false;
+    int  np   = 0; // LLAMA_KV_FAKEQ_NP: rescale each reconstruction to the norm of its unquantized coefficients, 1 = in the
+                   //   sigma-weighted basis, 2 = in the unit-variance basis (what a stateless cache type can do)
+    std::map<std::pair<int, int>, kv_fakeq_rec> rec; // (il, kind)
+};
+
+const kv_fakeq_t * kv_fakeq() {
+    static const kv_fakeq_t * m = []() -> const kv_fakeq_t * {
+        const char * path = getenv("LLAMA_KV_FAKEQ");
+        if (path == nullptr) {
+            return nullptr;
+        }
+        FILE * f = fopen(path, "rb");
+        if (f == nullptr) {
+            LLAMA_LOG_ERROR("%s: cannot open %s\n", __func__, path);
+            return nullptr;
+        }
+        auto * r = new kv_fakeq_t;
+        const char * nrm = getenv("LLAMA_KV_FAKEQ_NORM");
+        r->norm = nrm != nullptr && atoi(nrm) != 0;
+        const char * np = getenv("LLAMA_KV_FAKEQ_NP");
+        r->np = np != nullptr ? atoi(np) : 0;
+        int32_t hdr[4];
+        while (fread(hdr, sizeof(int32_t), 4, f) == 4) {
+            kv_fakeq_rec x;
+            x.D = hdr[1];
+            x.H = hdr[2];
+            const size_t hd = (size_t) x.H*x.D;
+            bool ok = true;
+            auto rd = [&](std::vector<float> & v, size_t n) {
+                v.resize(n);
+                ok = ok && fread(v.data(), sizeof(float), n, f) == n;
+            };
+            rd(x.mu, hd); rd(x.A, hd*x.D); rd(x.B, hd*x.D); rd(x.isg, hd); rd(x.sg, hd); rd(x.t, 8*hd); rd(x.w, 8*hd);
+            if (!ok) {
+                break;
+            }
+            r->rec[{hdr[0], hdr[3]}] = std::move(x);
+        }
+        fclose(f);
+        LLAMA_LOG_INFO("%s: fake-quantizing %zu K/V tensors from %s (per-token norm %d)\n", __func__, r->rec.size(), path, r->norm);
+        return r;
+    }();
+    return m;
+}
+} // namespace
+
+// Grouped TurboQuant caches (TBQG1_0 / TBQG2_0) store each head vector in a calibrated basis (LLAMA_KV_BASIS=<file>):
+// z = A (x - mu) / sigma, A orthogonal with its rows sorted into the type's bit groups (eigenvectors of the K/V covariance,
+// randomly rotated inside each group). For K, Q goes into the same basis scaled by sigma, so q'.z = q.(x - mu) and the
+// logits move by a per-query constant only; for V, the attention output comes back as mu + A^T (sigma * o). The bit groups
+// differ per type, so each record names its type. File (from gen_fakeq.py --basis-out): records {int32 il, D, H,
+// kind (0 K, 1 V) | bits << 4 (1 TBQG1_0, 2 TBQG2_0, 0 any)} then float mu[H][D], A[H][D][D], sigma[H][D].
+namespace {
+struct kv_basis_rec {
+    int D = 0, H = 0;
+    std::vector<float> mu, A, B, sg, isg; // B = A^T per head
+};
+struct kv_basis_t {
+    std::map<std::tuple<int, int, int>, kv_basis_rec> rec; // (il, kind, bits)
+};
+
+const kv_basis_t * kv_basis() {
+    static const kv_basis_t * m = []() -> const kv_basis_t * {
+        const char * path = getenv("LLAMA_KV_BASIS");
+        if (path == nullptr) {
+            return nullptr;
+        }
+        FILE * f = fopen(path, "rb");
+        if (f == nullptr) {
+            LLAMA_LOG_ERROR("%s: cannot open %s\n", __func__, path);
+            return nullptr;
+        }
+        auto * r = new kv_basis_t;
+        int32_t hdr[4];
+        while (fread(hdr, sizeof(int32_t), 4, f) == 4) {
+            kv_basis_rec x;
+            x.D = hdr[1];
+            x.H = hdr[2];
+            const size_t D = x.D, hd = (size_t) x.H*D;
+            x.mu.resize(hd); x.A.resize(hd*D); x.sg.resize(hd);
+            if (fread(x.mu.data(), sizeof(float), hd, f) != hd || fread(x.A.data(), sizeof(float), hd*D, f) != hd*D ||
+                fread(x.sg.data(), sizeof(float), hd, f) != hd) {
+                break;
+            }
+            x.B.resize(hd*D);
+            x.isg.resize(hd);
+            for (int h = 0; h < x.H; ++h) {
+                for (size_t i = 0; i < D; ++i) {
+                    for (size_t j = 0; j < D; ++j) {
+                        x.B[h*D*D + j*D + i] = x.A[h*D*D + i*D + j];
+                    }
+                }
+            }
+            for (size_t i = 0; i < hd; ++i) {
+                x.isg[i] = x.sg[i] > 0.0f ? 1.0f/x.sg[i] : 0.0f;
+            }
+            r->rec[{hdr[0], hdr[3] & 1, hdr[3] >> 4}] = std::move(x);
+        }
+        fclose(f);
+        LLAMA_LOG_INFO("%s: K/V bases for %zu tensors from %s\n", __func__, r->rec.size(), path);
+        return r;
+    }();
+    return m;
+}
+
+bool is_tbqg(ggml_type t) {
+    return t == GGML_TYPE_TBQG1_0 || t == GGML_TYPE_TBQG2_0;
+}
+} // namespace
+
+llm_kv_post llm_graph_context::build_kv_center(
+        ggml_tensor *& q_cur,
+        ggml_tensor *& k_cur,
+        ggml_tensor *& v_cur,
+        ggml_tensor *  sinks,
+        ggml_type      type_k,
+        ggml_type      type_v,
+        int            il) const {
+    llm_kv_post post;
+    auto input = [&](std::vector<float> data, int64_t ne0, int64_t ne1, int64_t ne2) {
+        auto in = std::make_unique<llm_graph_input_kv_mean>();
+        in->t = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, ne0, ne1, ne2);
+        ggml_set_input(in->t);
+        in->data = std::move(data);
+        ggml_tensor * t = in->t;
+        res->add_input(std::move(in));
+        return t;
+    };
+
+    // experiment: transform-coded cache simulation (see kv_fakeq)
+    if (const kv_fakeq_t * fq = kv_fakeq(); fq != nullptr) {
+        auto apply = [&](ggml_tensor * x, const kv_fakeq_rec & r) {
+            if (ggml_n_dims(x) != 3 || x->ne[0] != r.D || x->ne[1] != r.H) {
+                return x;
+            }
+            const int64_t D = r.D, H = r.H, hd = D*H;
+            auto part = [&](const std::vector<float> & v, int j) {
+                return std::vector<float>(v.begin() + j*hd, v.begin() + (j + 1)*hd);
+            };
+            ggml_tensor * mu = input(r.mu, D, H, 1);
+            ggml_tensor * xc = ggml_sub(ctx0, x, mu);
+            xc = ggml_cont(ctx0, ggml_permute(ctx0, xc, 0, 2, 1, 3));                      // [D, T, H]
+            ggml_tensor * y  = ggml_mul_mat(ctx0, input(r.A, D, D, H), xc);
+            ggml_tensor * z  = ggml_mul(ctx0, y, input(r.isg, D, 1, H));
+            ggml_tensor * g  = nullptr;
+            if (fq->norm) {
+                g = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_mean(ctx0, ggml_sqr(ctx0, z)), 1.0f, 1e-12f)); // [1, T, H]
+                z = ggml_div(ctx0, z, g);
+            }
+            ggml_tensor * a = ggml_abs(ctx0, z);
+            ggml_tensor * q = nullptr;
+            for (int j = 0; j < 8; ++j) {
+                bool used = false;
+                for (int64_t i = 0; i < hd && !used; ++i) {
+                    used = r.w[j*hd + i] != 0.0f;
+                }
+                if (!used) {
+                    continue;
+                }
+                ggml_tensor * st = ggml_step(ctx0, ggml_sub(ctx0, a, input(part(r.t, j), D, 1, H)));
+                st = ggml_mul(ctx0, st, input(part(r.w, j), D, 1, H));
+                q = q ? ggml_add(ctx0, q, st) : st;
+            }
+            ggml_tensor * yh = q ? ggml_mul(ctx0, ggml_sgn(ctx0, z), q) : ggml_scale(ctx0, z, 0.0f);
+            if (g) {
+                yh = ggml_mul(ctx0, yh, g);
+            }
+            if (fq->np == 2) {
+                ggml_tensor * z0 = ggml_mul(ctx0, y, input(r.isg, D, 1, H));
+                ggml_tensor * n2  = ggml_sum_rows(ctx0, ggml_sqr(ctx0, z0));
+                ggml_tensor * nh2 = ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, yh)), 1.0f, 1e-20f);
+                yh = ggml_mul(ctx0, yh, ggml_sqrt(ctx0, ggml_div(ctx0, n2, nh2)));
+            }
+            yh = ggml_mul(ctx0, yh, input(r.sg, D, 1, H));
+            if (fq->np == 1) {
+                ggml_tensor * n2  = ggml_sum_rows(ctx0, ggml_sqr(ctx0, y));                    // [1, T, H]
+                ggml_tensor * nh2 = ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, yh)), 1.0f, 1e-20f);
+                yh = ggml_mul(ctx0, yh, ggml_sqrt(ctx0, ggml_div(ctx0, n2, nh2)));
+            }
+            ggml_tensor * xh = ggml_mul_mat(ctx0, input(r.B, D, D, H), yh);                 // [D, T, H]
+            xh = ggml_cont(ctx0, ggml_permute(ctx0, xh, 0, 2, 1, 3));                       // [D, H, T]
+            return ggml_add(ctx0, xh, mu);
+        };
+        if (auto it = fq->rec.find({il, 0}); it != fq->rec.end()) {
+            k_cur = apply(k_cur, it->second);
+        }
+        if (auto it = fq->rec.find({il, 1}); it != fq->rec.end()) {
+            v_cur = apply(v_cur, it->second);
+        }
+    }
+
+    // grouped TurboQuant cache halves: move K (and Q) / V into the calibrated basis (see kv_basis)
+    const bool gk = is_tbqg(type_k), gv = is_tbqg(type_v);
+    if (gk || gv) {
+        const kv_basis_t * kb = kv_basis();
+        if (kb == nullptr) {
+            GGML_ABORT("a %s/%s KV cache needs the model's K/V bases: set LLAMA_KV_BASIS", ggml_type_name(type_k), ggml_type_name(type_v));
+        }
+        GGML_ASSERT(sinks == nullptr && "grouped TurboQuant caches move the logits by a per-query constant; sinks would see it");
+        const int64_t n_head_q = q_cur->ne[1];
+        auto rec = [&](int kind) -> const kv_basis_rec & {
+            const ggml_type t = kind ? type_v : type_k;
+            auto it = kb->rec.find({il, kind, t == GGML_TYPE_TBQG1_0 ? 1 : 2});
+            if (it == kb->rec.end()) {
+                it = kb->rec.find({il, kind, 0});
+            }
+            if (it == kb->rec.end()) {
+                GGML_ABORT("LLAMA_KV_BASIS has no %s basis for layer %d", ggml_type_name(t), il);
+            }
+            return it->second;
+        };
+        // per KV head [D, 1, H] -> per query head [D, 1, n_head_q]
+        auto per_q = [&](const std::vector<float> & v, int64_t D, int64_t H) {
+            std::vector<float> o((size_t) D*n_head_q);
+            for (int64_t h = 0; h < n_head_q; ++h) {
+                std::copy_n(v.data() + (h / (n_head_q / H))*D, D, o.data() + h*D);
+            }
+            return o;
+        };
+        // x [D, H, T] -> A (x - mu) per head, times s [D, 1, H]
+        auto to_basis = [&](ggml_tensor * x, ggml_tensor * A, ggml_tensor * mu, ggml_tensor * s) {
+            if (mu) {
+                x = ggml_sub(ctx0, x, mu);
+            }
+            x = ggml_cont(ctx0, ggml_permute(ctx0, x, 0, 2, 1, 3));            // [D, T, H]
+            x = ggml_mul(ctx0, ggml_mul_mat(ctx0, A, x), s);
+            return ggml_cont(ctx0, ggml_permute(ctx0, x, 0, 2, 1, 3));         // [D, H, T]
+        };
+        if (gk) {
+            const kv_basis_rec & r = rec(0);
+            GGML_ASSERT(k_cur->ne[0] == r.D && k_cur->ne[1] == r.H && q_cur->ne[0] == r.D);
+            ggml_tensor * A = input(r.A, r.D, r.D, r.H);
+            k_cur = to_basis(k_cur, A, input(r.mu, r.D, r.H, 1), input(r.isg, r.D, 1, r.H));
+            q_cur = to_basis(q_cur, A, nullptr, input(per_q(r.sg, r.D, r.H), r.D, 1, n_head_q));
+            cb(k_cur, "k_basis", il);
+            cb(q_cur, "q_basis", il);
+        }
+        if (gv) {
+            const kv_basis_rec & r = rec(1);
+            GGML_ASSERT(v_cur->ne[0] == r.D && v_cur->ne[1] == r.H);
+            v_cur = to_basis(v_cur, input(r.A, r.D, r.D, r.H), input(r.mu, r.D, r.H, 1), input(r.isg, r.D, 1, r.H));
+            cb(v_cur, "v_basis", il);
+            post.b_v  = input(r.B, r.D, r.D, r.H);
+            post.s_v  = input(per_q(r.sg, r.D, r.H), r.D, 1, n_head_q);
+            post.mu_v = input(per_q(r.mu, r.D, r.H), r.D*n_head_q, 1, 1);
+        }
+    }
+
+    if (const kv_means_t * km = kv_means(); km != nullptr && km->mu.count(il) && sinks == nullptr &&
+            ggml_n_dims(k_cur) == 3 && k_cur->ne[0] == km->D && k_cur->ne[1] == km->H && v_cur->ne[0] == km->D && v_cur->ne[1] == km->H) {
+        const auto & [mu_k, mu_v] = km->mu.at(il);
+        if (km->k && !gk) {
+            k_cur = ggml_sub(ctx0, k_cur, input(mu_k, km->D, km->H, 1));
+        }
+        if (km->v && !gv) {
+            v_cur = ggml_sub(ctx0, v_cur, input(mu_v, km->D, km->H, 1));
+            // query head h reads KV head h / (n_head / n_head_kv)
+            const int64_t n_head_q = q_cur->ne[1];
+            std::vector<float> vq((size_t) km->D*n_head_q);
+            for (int64_t h = 0; h < n_head_q; ++h) {
+                std::copy_n(mu_v.data() + (h / (n_head_q / km->H))*km->D, km->D, vq.data() + h*km->D);
+            }
+            post.mu_v = input(std::move(vq), km->D*n_head_q, 1, 1);
+        }
+    }
+    return post;
+}
+
+ggml_tensor * llm_graph_context::build_kv_post(ggml_tensor * cur, const llm_kv_post & post) const {
+    if (post.b_v) {
+        // cur [D*n_head_q, T] in V's basis: scale, back through A^T per KV head
+        const int64_t D = post.b_v->ne[0], n_head_q = post.s_v->ne[2];
+        ggml_tensor * o = ggml_reshape_3d(ctx0, cur, D, n_head_q, cur->ne[0]*cur->ne[1]/(D*n_head_q));
+        o = ggml_cont(ctx0, ggml_permute(ctx0, o, 0, 2, 1, 3));                // [D, T, n_head_q]
+        o = ggml_mul_mat(ctx0, post.b_v, ggml_mul(ctx0, o, post.s_v));
+        o = ggml_cont(ctx0, ggml_permute(ctx0, o, 0, 2, 1, 3));                // [D, n_head_q, T]
+        cur = ggml_reshape_2d(ctx0, o, cur->ne[0], cur->ne[1]);
+    }
+    if (post.mu_v) {
+        cur = ggml_add(ctx0, cur, post.mu_v);
+    }
+    return cur;
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_kv * inp,
         ggml_tensor * wo,
@@ -3520,6 +3910,10 @@ ggml_tensor * llm_graph_context::build_attn(
             float     kq_scale,
             int       il) const {
     GGML_ASSERT(v_mla == nullptr);
+
+    // K/V mean centering and grouped TurboQuant bases (see kv_means, kv_basis)
+    const llm_kv_post kv_post = build_kv_center(q_cur, k_cur, v_cur, sinks,
+            inp->mctx->get_k(ctx0, il)->type, inp->mctx->get_v(ctx0, il)->type, il);
 
     if (inp->self_k_rot[il]) {
         q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
@@ -3573,6 +3967,8 @@ ggml_tensor * llm_graph_context::build_attn(
     if (inp->self_v_rot[il]) {
         cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
     }
+
+    cur = build_kv_post(cur, kv_post);
 
     if (wo) {
         cur = build_lora_mm(wo, cur);

@@ -130,5 +130,9 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
         list(APPEND SRCS ${MMA_SRCS})
     endforeach()
 
+    # TurboQuant KV caches (TBQ3_0/TBQ4_0) read by the MMA kernel directly, independent of GGML_CUDA_FA_QUANTS
+    file(GLOB TBQ_SRCS "${DIR}/template-instances/fattn-mma-tbq-instance-*.cu")
+    list(APPEND SRCS ${TBQ_SRCS})
+
     set(${OUT_SRCS} ${SRCS} PARENT_SCOPE)
 endfunction()

@@ -11383,9 +11383,10 @@ struct test_lightning_indexer : public test_case {
     const int64_t nm; // ne[3] of mask
 
     const ggml_type type_K;
+    const bool range; // i32 mask: the visible key range of each row
 
     std::string vars() override {
-        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K);
+        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K) + (range ? ",range=1" : "");
     }
 
     double max_nmse_err() override {
@@ -11397,8 +11398,9 @@ struct test_lightning_indexer : public test_case {
         return ((2 * hsk + 2) * nh + 1) * kv * nb * ns;
     }
 
-    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16)
-        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K) {}
+    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1,
+            ggml_type type_K = GGML_TYPE_F16, bool range = false)
+        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), range(range) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
@@ -11413,8 +11415,10 @@ struct test_lightning_indexer : public test_case {
         ggml_set_param(w);
         ggml_set_name(w, "w");
 
-        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nm);
-        ggml_set_param(m);
+        ggml_tensor * m = range ? ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, nb, 1, nm) : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nm);
+        if (!range) {
+            ggml_set_param(m);
+        }
         ggml_set_name(m, "m");
 
         ggml_tensor * out = ggml_lightning_indexer(ctx, q, k, w, m);
@@ -11425,8 +11429,143 @@ struct test_lightning_indexer : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            if (strcmp(t->name, "m") == 0) {
+            if (strcmp(t->name, "m") == 0 && range) {
+                // a growing prefix as in a causal sequence, some rows start late or see nothing
+                std::vector<int32_t> r(ggml_nelements(t));
+                for (int64_t i = 0; i < (int64_t) r.size()/2; ++i) {
+                    const int64_t lo = i % 7 == 3 ? kv/3 : 0;
+                    const int64_t hi = i % 11 == 5 ? lo : std::min<int64_t>(kv, lo + 1 + (i*37) % kv);
+                    r[2*i + 0] = (int32_t) lo;
+                    r[2*i + 1] = (int32_t) hi;
+                }
+                ggml_backend_tensor_set(t, r.data(), 0, r.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "m") == 0) {
                 init_tensor_kq_mask(t);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// GGML_OP_TOP_K_ROWS
+struct test_top_k_rows : public test_case {
+    const int64_t n_kv;
+    const int64_t n_blk;   // 0: no blocks, a pick is a cell
+    const int64_t n_pick;
+    const int64_t n_top;
+    const int64_t n_extra; // 0: no extra cells
+    const bool    score;   // false: every pick is live
+    const int64_t nb;      // rows of top_k
+    const int     group;
+    const int64_t n_rows;  // 0: enough for every group
+    const bool    mask;    // the mask over the lists instead of the lists
+    const bool    range;   // the score is the live pick range [lo, hi) of each row (i32 [2, nb])
+
+    std::string vars() override {
+        return VARS_TO_STR11(n_kv, n_blk, n_pick, n_top, n_extra, score, nb, group, n_rows, mask, real_rows()) +
+            (range ? ",range=1" : "");
+    }
+
+    int64_t real_rows() const {
+        return n_rows > 0 ? n_rows : group*(n_top*std::max<int64_t>(n_blk, 1) + n_extra);
+    }
+
+    // cell ids and 0/-inf: exact; the harness checks the -inf pattern
+    double max_err() override {
+        return 0.0;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double result = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::isfinite(a[i]) && std::isfinite(b[i])) {
+                result = std::max(result, (double) fabsf(a[i] - b[i]));
+            }
+        }
+        return result;
+    }
+
+    test_top_k_rows(int64_t n_kv = 4096, int64_t n_blk = 4, int64_t n_pick = 1024, int64_t n_top = 64, int64_t n_extra = 3,
+            bool score = true, int64_t nb = 64, int group = 8, int64_t n_rows = 0, bool mask = false, bool range = false)
+        : n_kv(n_kv), n_blk(n_blk), n_pick(n_blk ? n_pick : n_kv), n_top(n_top), n_extra(n_extra), score(score), nb(nb),
+          group(group), n_rows(n_rows), mask(mask), range(range) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * top_k = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_top, nb);
+        ggml_set_name(top_k, "top_k");
+
+        ggml_tensor * s = nullptr;
+        if (score) {
+            s = range ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, nb) : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pick, nb);
+            ggml_set_name(s, "score");
+        }
+
+        ggml_tensor * blocks = nullptr;
+        if (n_blk > 0) {
+            blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_blk, n_pick);
+            ggml_set_name(blocks, "blocks");
+        }
+
+        ggml_tensor * extra = nullptr;
+        if (n_extra > 0) {
+            extra = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_extra, nb);
+            ggml_set_name(extra, "extra");
+        }
+
+        ggml_tensor * out = ggml_top_k_rows(ctx, top_k, s, blocks, extra, n_kv, group, real_rows());
+        if (mask) {
+            out = ggml_top_k_rows_mask(ctx, out, top_k, s, blocks, extra, n_kv);
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x5257);
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "score") == 0 && range) {
+                // a growing visible prefix as in a causal sequence, some rows start late or see nothing
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (int64_t i = 0; i < nb; ++i) {
+                    const int64_t lo = i % 5 == 2 ? n_pick/4 : 0;
+                    const int64_t hi = i % 9 == 4 ? lo : std::min<int64_t>(n_pick, lo + 1 + (i*n_pick)/std::max<int64_t>(nb, 1));
+                    data[2*i + 0] = (int32_t) lo;
+                    data[2*i + 1] = (int32_t) hi;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "score") == 0) {
+                // -inf marks the picks a row cannot see
+                std::vector<float> data(ggml_nelements(t));
+                std::uniform_real_distribution<float> dis(0.0f, 1.0f);
+                for (auto & v : data) {
+                    v = gen() % 4 == 0 ? -INFINITY : dis(gen);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (strcmp(t->name, "top_k") == 0) {
+                // neighboring rows share most picks, as consecutive queries do; some picks are out of range
+                std::vector<int32_t> data(ggml_nelements(t));
+                std::uniform_int_distribution<int32_t> pick(0, n_pick - 1);
+                for (int64_t r = 0; r < nb; ++r) {
+                    for (int64_t j = 0; j < n_top; ++j) {
+                        const uint32_t u = gen() % 16;
+                        data[r*n_top + j] = r > 0 && u < 10 ? data[(r - 1)*n_top + j] : u == 10 ? -1 : u == 11 ? (int32_t) n_pick : pick(gen);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "blocks") == 0 || strcmp(t->name, "extra") == 0) {
+                // mostly consecutive cells, some out of range
+                const bool is_blocks = strcmp(t->name, "blocks") == 0;
+                std::vector<int32_t> data(ggml_nelements(t));
+                std::uniform_int_distribution<int64_t> cell(0, n_kv - 1);
+                for (int64_t i = 0; i < (int64_t) data.size(); ++i) {
+                    const uint32_t u = gen() % 16;
+                    const int64_t c = u == 0 ? n_kv : u == 1 ? -1 : is_blocks && u < 12 ? (i*7) % n_kv : cell(gen);
+                    data[i] = (int32_t) c;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
             } else {
                 init_tensor_uniform(t);
             }
@@ -12251,6 +12390,11 @@ static const ggml_type other_types[] = {
     GGML_TYPE_BF16,
 };
 
+static const ggml_type turboq_types[] = {
+    GGML_TYPE_TBQ3_0,
+    GGML_TYPE_TBQ4_0,
+};
+
 #ifdef _MSC_VER
 // Workaround long compile time with msvc
 #pragma optimize("", off)
@@ -12367,6 +12511,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 1}));   // ne[2] > 1
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 1, 2}));   // ne[3] > 1
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 3}));   // ne[2] > 1 and ne[3] > 1
+    }
+    for (ggml_type type : turboq_types) {
+        for (bool v : {false, true}) {
+            test_cases.emplace_back(new test_get_rows(type, 256, 5, 4, 1, 1, v));
+        }
     }
 
     // the fused op chains of the Inkling 2 graph
@@ -12590,6 +12739,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (bool v : {false, true}) {
         test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_I32, 256, 5, 4, 1, v));
     }
+    for (ggml_type type : turboq_types) {
+        for (bool v : {false, true}) {
+            test_cases.emplace_back(new test_get_rows_back(type, 256, 5, 4, 1, v));
+        }
+    }
 
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
@@ -12615,6 +12769,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, true));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, true));
+    for (ggml_type type : turboq_types) {
+        for (bool v : {false, true}) {
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, type, GGML_TYPE_I64, { 256, 5, 1, 3 }, { 1, 1 }, 1, v));
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, type, GGML_TYPE_I64, { 256, 11, 1, 1 }, { 2, 3 }, 7, v));
+        }
+    }
     // BF16 source: one case per type covers batch dims, broadcast indices and gaps between rows
     for (ggml_type type : all_types) {
         test_cases.emplace_back(new test_set_rows(GGML_TYPE_BF16, type, GGML_TYPE_I64, { 256, 11, 1, 1 }, { 2, 3, }, 7, true));
@@ -13195,9 +13355,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     for (ggml_type type_src : all_types) {
-        for (ggml_type type_dst : {GGML_TYPE_F32}) {
+        if (!ggml_is_quantized(type_src)) {
+            continue;
+        }
+        test_cases.emplace_back(new test_cpy(type_src, GGML_TYPE_F32, {256, 4, 4, 4}));
+        test_cases.emplace_back(new test_cpy(type_src, GGML_TYPE_F32, {256, 2, 3, 4}, {-1,-1,-1,-1}, {0, 2, 1, 3})); // cpy by rows
+    }
+    for (ggml_type type : turboq_types) {
+        test_cases.emplace_back(new test_cpy(type, GGML_TYPE_F32, {256, 4, 4, 4}));
+        test_cases.emplace_back(new test_cpy(type, GGML_TYPE_F32, {256, 2, 3, 4}, {-1,-1,-1,-1}, {0, 2, 1, 3})); // cpy by rows
+    }
+    for (ggml_type type_src : all_types) {
+        if (!ggml_is_quantized(type_src)) {
+            continue;
+        }
+        for (ggml_type type_dst : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
             test_cases.emplace_back(new test_cpy(type_src, type_dst, {256, 4, 4, 4}));
             test_cases.emplace_back(new test_cpy(type_src, type_dst, {256, 2, 3, 4}, {-1,-1,-1,-1}, {0, 2, 1, 3})); // cpy by rows
+        }
+    }
+    for (ggml_type type : turboq_types) {
+        for (ggml_type type_dst : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+            test_cases.emplace_back(new test_cpy(type, type_dst, {256, 4, 4, 4}));
+            test_cases.emplace_back(new test_cpy(type, type_dst, {256, 2, 3, 4}, {-1,-1,-1,-1}, {0, 2, 1, 3})); // cpy by rows
         }
     }
     for (ggml_type type_src : {GGML_TYPE_F16, GGML_TYPE_F32}) {
@@ -13272,6 +13452,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 std::next_permutation(cur.begin(), cur.end());
             } while (cur != canonical);
         }
+    for (ggml_type type : turboq_types) {
+        test_cases.emplace_back(new test_cpy(type, type, {256, 4, 4, 4}));
+        test_cases.emplace_back(new test_cpy(type, type, {256, 2, 3, 4}, {-1, -1, -1, -1}, {0, 2, 1, 3}));
+    }
     }
 
     for (ggml_type type_dst : { GGML_TYPE_F32, GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
@@ -14780,6 +14964,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // TurboQuant K/V read by the MMA kernel: MB3-like shapes (2 K/V heads, GQA 8) for head sizes 128 and 256,
+    // decode and prefill batches, a KV length that is not a multiple of the tile, and a sparse (QSA-style) mask
+    for (ggml_type type : turboq_types) {
+        for (int64_t hs : {128, 256}) {
+            for (int64_t nb : {1, 4, 32, 512}) {
+                for (int64_t kv : {512, 1100, 8192}) {
+                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type, type));
+                }
+            }
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {1, 1}, 1024, 8, true, false, 0, 0, GGML_PREC_F32, type, type));
+            for (int64_t nb : {1, 32}) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {8, 1}, 16384, nb, true, false, 0, 0, GGML_PREC_F32, type, type,
+                                                                {0, 1, 2, 3}, true, false, 1024));
+            }
+        }
+    }
 
     // single inplace test per type/mode/ff
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
@@ -15364,8 +15564,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 4, true, false, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
 
+    // QSA selection lists and their masks
+    for (bool mask : {false, true}) {
+        for (int group : {1, 4, 8}) {
+            test_cases.emplace_back(new test_top_k_rows(4096, 4, 1024, 64, 3, true, 64, group, 0, mask));
+            test_cases.emplace_back(new test_top_k_rows(4096, 4, 1024, 64, 3, true,  8, group, 0, mask));
+            test_cases.emplace_back(new test_top_k_rows(4096, 4, 1024, 64, 3, true, 64, group, 256, mask)); // lists cut short
+            test_cases.emplace_back(new test_top_k_rows(1000, 0, 0,    40, 0, false, 16, group, 0, mask));
+            test_cases.emplace_back(new test_top_k_rows(1000, 3, 300,  40, 2, false, 16, group, 0, mask));
+            test_cases.emplace_back(new test_top_k_rows(4096, 4, 1024, 64, 3, true, 64, group, 0, mask, true));
+            test_cases.emplace_back(new test_top_k_rows(1000, 0, 0,    40, 0, true, 16, group, 0, mask, true));
+        }
+        test_cases.emplace_back(new test_top_k_rows(4096, 4, 1024, 64, 3, true, 1, 1, 0, mask));
+        test_cases.emplace_back(new test_top_k_rows(4096, 4, 1024, 64, 3, true, 5, 1, 0, mask));
+        // groups in several bitmap batches
+        test_cases.emplace_back(new test_top_k_rows(int64_t(1) << 26, 4, 1 << 20, 32, 3, true, 96, 1, 0, mask));
+    }
+
     // flash attention over a list of K/V rows per slice (unified KV cache)
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257, 3, 2, GGML_TYPE_F16, true));
+    // TurboQuant caches read through the lists (QSA selection lists)
+    for (ggml_type t : {GGML_TYPE_TBQ1_0, GGML_TYPE_TBQ2_0, GGML_TYPE_TBQ4_0, GGML_TYPE_TBQG1_0}) {
+        for (int64_t nb : {1, 4, 8}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, nb, 4, t));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4096, 1024, 8, 3, t, true));
+    }
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 8, 2, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 256, 2, GGML_TYPE_BF16));
@@ -15951,6 +16175,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int kv : { 1, 7, 8, 63, 64, 65 }) {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
+        }
+    }
+    // range masks through the many-head kernels
+    for (int nh : { 16, 64 }) {
+        for (int bs : { 1, 33 }) {
+            test_cases.emplace_back(new test_lightning_indexer(128, nh, 300, bs, 2, 1, GGML_TYPE_F16, true));
+            test_cases.emplace_back(new test_lightning_indexer(128, nh, 300, bs, 2, 1, GGML_TYPE_Q8_0, true));
+        }
+    }
+
+    // 4 heads (Qwen4 QSA): the per-key decode kernel below 16 tokens, the MMA token-tile kernel from 16, partial token and
+    // key tiles, several streams
+    for (int kv : { 1, 63, 300, 1000 }) {
+        for (int bs : { 1, 5, 15, 16, 17, 33 }) {
+            for (auto [ns, nm] : { std::pair{1, 1}, std::pair{2, 1} }) {
+                for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q5_1}) {
+                    test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, ns, nm, type_K));
+                    test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, ns, nm, type_K, true));
+                }
+            }
         }
     }
 
@@ -16724,6 +16968,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // Qwen4 QSA (MB3) sparse attention prefill: head 256, 2 KV heads x 8, 512 queries over ~2051 selected cells of n_kv
+    for (int64_t kv : { 65536, 262144 }) {
+        for (ggml_type t : { GGML_TYPE_TBQ1_0, GGML_TYPE_Q4_0 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 512, true, false, 0.0f, 0.0f, GGML_PREC_F32,
+                t, t, {0, 1, 2, 3}, true, false, 2051));
+        }
+    }
+
+    // Qwen4 QSA (MB3) at long context: 4 indexer heads over n_pool = depth/4 pooled q4_0 keys, top 512 pools, the fused
+    // keep mask over n_kv = 4*n_pool cells; decode (1 row) and prefill (512 rows)
+    for (int64_t n_pool : { 16384, 65536, 262144 }) {
+        for (int64_t nb : { 1, 512 }) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, n_pool, nb, 1, 1, GGML_TYPE_Q4_0));
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n_pool, nb, 1, 1}, 512));
+            test_cases.emplace_back(new test_top_k_mask(GGML_TYPE_F16, 4*n_pool, 4, n_pool, 512, 3, true, nb, 1, 1, true, true));
+            test_cases.emplace_back(new test_get_rows(GGML_TYPE_Q4_0, 128, n_pool, n_pool, 1, 1, false));
+            // the selection as lists per 8 queries and the mask over them (QSA rows path)
+            const int group = nb % 8 == 0 ? 8 : 1;
+            test_cases.emplace_back(new test_top_k_rows(4*n_pool, 4, n_pool, 512, 3, true, nb, group, GGML_PAD(group*2051, 256), false));
+            test_cases.emplace_back(new test_top_k_rows(4*n_pool, 4, n_pool, 512, 3, true, nb, group, GGML_PAD(group*2051, 256), true));
+        }
+    }
+    // MB3 attention over the selection lists: 8 queries per slice, ~2.6x one query's 2051 cells (measured union)
+    for (ggml_type t : {GGML_TYPE_TBQ1_0, GGML_TYPE_TBQ4_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 262144, 16640, 8, 64, t));
+    }
+
     // launch-overhead isolation: single L2_NORM launch vs batched siblings at the GDN
     // production shape (strided qkv views) -- perf-mode only, the eval list has its own
     // 2/4-wide coverage
@@ -17382,3 +17653,4 @@ int main(int argc, char ** argv) {
 
     return 0;
 }
+

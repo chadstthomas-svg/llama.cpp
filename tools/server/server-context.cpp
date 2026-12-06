@@ -1479,7 +1479,7 @@ private:
         // Necessary similarity of prompt for slot selection
         slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
 
-        const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
+        const int n_ctx_train = n_ctx_train_eff();
 
         {
             // note: the capping itself is done in n_ctx_slot(), here we only report it
@@ -5041,7 +5041,16 @@ private:
         });
     }
 
-    // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
+    // the training context of the model, stretched by an explicit context-extending --rope-scale (e.g. YaRN)
+    int n_ctx_train_eff() const {
+        const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
+        if (params_base.rope_freq_scale > 0.0f && params_base.rope_freq_scale < 1.0f) {
+            return (int) std::min<double>(INT32_MAX, n_ctx_train / (double) params_base.rope_freq_scale);
+        }
+        return n_ctx_train;
+    }
+
+    // context size of a single slot, capped by --kv-unified-per-slot and by the (scaled) training context of the model
     int n_ctx_slot() const {
         int res = llama_n_ctx_seq(ctx_tgt);
 
@@ -5049,7 +5058,7 @@ private:
             res = std::min(res, params_base.kv_unified_per_slot);
         }
 
-        return std::min(res, llama_model_n_ctx_train(model_tgt));
+        return std::min(res, n_ctx_train_eff());
     }
 
     server_response_reader get_response_reader() {

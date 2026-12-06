@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <type_traits>
+#include <vector>
 
 // ggml_compute_forward_dup
 
@@ -472,6 +474,33 @@ static void ggml_compute_forward_dup_bytes(
     }
 }
 
+template<typename dst_t>
+static inline void ggml_dup_from_float_row(const float * src, dst_t * dst, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+        dst[i] = (dst_t) src[i];
+    }
+}
+
+template<>
+inline void ggml_dup_from_float_row<float>(const float * src, float * dst, int64_t n) {
+    ggml_vec_cpy_f32(n, dst, src);
+}
+
+template<>
+inline void ggml_dup_from_float_row<ggml_fp16_t>(const float * src, ggml_fp16_t * dst, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+        dst[i] = GGML_CPU_FP32_TO_FP16(src[i]);
+    }
+}
+
+template<>
+inline void ggml_dup_from_float_row<ggml_bf16_t>(const float * src, ggml_bf16_t * dst, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+        dst[i] = GGML_FP32_TO_BF16(src[i]);
+    }
+}
+
+template<typename dst_t>
 static void ggml_compute_forward_dup_from_q(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
@@ -517,9 +546,19 @@ static void ggml_compute_forward_dup_from_q(
         const int64_t i10 = i - i13*ne10*ne11*ne12 - i12*ne10*ne11 - i11*ne10;
         const int64_t dst_offset = i10*nb10 + i11*nb11 + i12*nb12 + i13*nb13;
 
-        dequantize_row_q(
-                (const void *) ((char *) src0->data + x_offset),
-                     (float *) ((char *)  dst->data + dst_offset), qk);
+        if constexpr (std::is_same_v<dst_t, float>) {
+            dequantize_row_q(
+                    (const void *) ((char *) src0->data + x_offset),
+                    (float *) ((char *) dst->data + dst_offset), qk);
+        } else {
+            std::vector<float> tmp(qk);
+
+            dequantize_row_q(
+                    (const void *) ((char *) src0->data + x_offset),
+                    tmp.data(), qk);
+
+            ggml_dup_from_float_row(tmp.data(), (dst_t *) ((char *) dst->data + dst_offset), qk);
+        }
     }
 }
 
@@ -574,9 +613,19 @@ void ggml_compute_forward_dup(
             } break;
         default:
             {
-                if (ggml_is_quantized(src0->type) && dst->type == GGML_TYPE_F32) {
-                    ggml_compute_forward_dup_from_q(params, dst);
-                    break;
+                if (ggml_is_quantized(src0->type)) {
+                    if (dst->type == GGML_TYPE_F32) {
+                        ggml_compute_forward_dup_from_q<float>(params, dst);
+                        break;
+                    }
+                    if (dst->type == GGML_TYPE_F16) {
+                        ggml_compute_forward_dup_from_q<ggml_fp16_t>(params, dst);
+                        break;
+                    }
+                    if (dst->type == GGML_TYPE_BF16) {
+                        ggml_compute_forward_dup_from_q<ggml_bf16_t>(params, dst);
+                        break;
+                    }
                 }
                 GGML_ABORT("fatal error");
             }
@@ -690,6 +739,12 @@ void ggml_compute_forward_add(
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_TBQ3_0:
+        case GGML_TYPE_TBQ4_0:
+        case GGML_TYPE_TBQ2_0:
+        case GGML_TYPE_TBQ1_0:
+        case GGML_TYPE_TBQG1_0:
+        case GGML_TYPE_TBQG2_0:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -1148,6 +1203,12 @@ void ggml_compute_forward_add1(
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_TBQ3_0:
+        case GGML_TYPE_TBQ4_0:
+        case GGML_TYPE_TBQ2_0:
+        case GGML_TYPE_TBQ1_0:
+        case GGML_TYPE_TBQG1_0:
+        case GGML_TYPE_TBQG2_0:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -1280,6 +1341,12 @@ void ggml_compute_forward_acc(
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_TBQ3_0:
+        case GGML_TYPE_TBQ4_0:
+        case GGML_TYPE_TBQ2_0:
+        case GGML_TYPE_TBQ1_0:
+        case GGML_TYPE_TBQG1_0:
+        case GGML_TYPE_TBQG2_0:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -5020,6 +5087,12 @@ void ggml_compute_forward_out_prod(
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_TBQ3_0:
+        case GGML_TYPE_TBQ4_0:
+        case GGML_TYPE_TBQ2_0:
+        case GGML_TYPE_TBQ1_0:
+        case GGML_TYPE_TBQG1_0:
+        case GGML_TYPE_TBQG2_0:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -5351,6 +5424,12 @@ void ggml_compute_forward_set(
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_TBQ3_0:
+        case GGML_TYPE_TBQ4_0:
+        case GGML_TYPE_TBQ2_0:
+        case GGML_TYPE_TBQ1_0:
+        case GGML_TYPE_TBQG1_0:
+        case GGML_TYPE_TBQG2_0:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -5577,6 +5656,12 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_TBQ3_0:
+        case GGML_TYPE_TBQ4_0:
+        case GGML_TYPE_TBQ2_0:
+        case GGML_TYPE_TBQ1_0:
+        case GGML_TYPE_TBQG1_0:
+        case GGML_TYPE_TBQG2_0:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -6284,6 +6369,12 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_TBQ3_0:
+        case GGML_TYPE_TBQ4_0:
+        case GGML_TYPE_TBQ2_0:
+        case GGML_TYPE_TBQ1_0:
+        case GGML_TYPE_TBQG1_0:
+        case GGML_TYPE_TBQG2_0:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
@@ -11952,6 +12043,97 @@ void ggml_compute_forward_top_k_mask(
     }
 }
 
+// ggml_compute_forward_top_k_rows
+
+void ggml_compute_forward_top_k_rows(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * top_k  = dst->src[0];
+    const ggml_tensor * score  = dst->src[1];
+    const ggml_tensor * blocks = dst->src[2];
+    const ggml_tensor * extra  = dst->src[3];
+    const ggml_tensor * rows   = dst->src[4];
+
+    const int64_t n_kv    = ggml_get_op_params_i32(dst, 0);
+    const int64_t n_group = ggml_get_op_params_i32(dst, 1);
+    const bool    is_mask = ggml_get_op_params_i32(dst, 2) != 0;
+
+    const int64_t n_top   = top_k->ne[0];
+    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    // an i32 score is the live range [lo, hi) of the picks of each row
+    const bool    range   = score && score->type == GGML_TYPE_I32;
+    const int64_t n_pick  = blocks ? blocks->ne[1] : score && !range ? score->ne[0] : n_kv;
+    const int64_t n_extra = extra ? extra->ne[0] : 0;
+    const int64_t n_rows  = dst->ne[0];
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    // calls f(c) for every kept cell of row i (cells kept twice are passed twice)
+    auto for_kept = [&](int64_t i, auto && f) {
+        const char * top_k_row = (const char *) top_k->data + i*top_k->nb[1];
+        for (int64_t j = 0; j < n_top; ++j) {
+            const int32_t p = *(const int32_t *) (top_k_row + j*top_k->nb[0]);
+            if (p < 0 || p >= n_pick) {
+                continue;
+            }
+            if (range) {
+                const int32_t * r = (const int32_t *) ((const char *) score->data + i*score->nb[1]);
+                if (p < r[0] || p >= r[1]) {
+                    continue;
+                }
+            } else if (score && !(*(const float *) ((const char *) score->data + p*score->nb[0] + i*score->nb[1]) > -INFINITY)) {
+                continue;
+            }
+            for (int64_t k = 0; k < n_blk; ++k) {
+                const int32_t c = blocks ? *(const int32_t *) ((const char *) blocks->data + k*blocks->nb[0] + p*blocks->nb[1]) : p;
+                if (c >= 0 && c < n_kv) {
+                    f(c);
+                }
+            }
+        }
+        for (int64_t j = 0; j < n_extra; ++j) {
+            const int32_t c = *(const int32_t *) ((const char *) extra->data + j*extra->nb[0] + i*extra->nb[1]);
+            if (c >= 0 && c < n_kv) {
+                f(c);
+            }
+        }
+    };
+
+    if (!is_mask) {
+        std::vector<int32_t> cells;
+        for (int64_t g = ith; g < dst->ne[1]; g += nth) {
+            cells.clear();
+            for (int64_t i = g*n_group; i < (g + 1)*n_group; ++i) {
+                for_kept(i, [&](int32_t c) { cells.push_back(c); });
+            }
+            std::sort(cells.begin(), cells.end());
+            cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+
+            int32_t * out = (int32_t *) ((char *) dst->data + g*dst->nb[1]);
+            const int64_t n = std::min<int64_t>(cells.size(), n_rows);
+            std::copy(cells.begin(), cells.begin() + n, out);
+            std::fill(out + n, out + n_rows, -1);
+        }
+        return;
+    }
+
+    // the lists are ascending with the -1 padding at the end: search them as unsigned
+    const ggml_fp16_t ninf = GGML_CPU_FP32_TO_FP16(-INFINITY);
+    const ggml_fp16_t zero = GGML_CPU_FP32_TO_FP16(0.0f);
+    for (int64_t i = ith; i < dst->ne[1]; i += nth) {
+        const uint32_t * list = (const uint32_t *) ((const char *) rows->data + (i/n_group)*rows->nb[1]);
+        ggml_fp16_t * out = (ggml_fp16_t *) ((char *) dst->data + i*dst->nb[1]);
+        std::fill(out, out + n_rows, ninf);
+        for_kept(i, [&](int32_t c) {
+            const uint32_t * it = std::lower_bound(list, list + n_rows, (uint32_t) c);
+            if (it != list + n_rows && *it == (uint32_t) c) {
+                out[it - list] = zero;
+            }
+        });
+    }
+}
+
 // ggml_compute_forward_rwkv_wkv7
 
 static void ggml_compute_forward_rwkv_wkv7_f32(
@@ -12730,7 +12912,7 @@ void ggml_compute_forward_lightning_indexer(
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(   q->type == GGML_TYPE_F32);
     GGML_ASSERT(   w->type == GGML_TYPE_F32);
-    GGML_ASSERT(   m->type == GGML_TYPE_F16);
+    GGML_ASSERT(   m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_I32);
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -12777,6 +12959,8 @@ void ggml_compute_forward_lightning_indexer(
             const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
             const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
             float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
+            // an i32 mask is the visible range [lo, hi) of the row
+            const int32_t     *   r_row = m->type == GGML_TYPE_I32 ? (const int32_t *) m_row : nullptr;
             for (int ik = ir0; ik < ir1; ++ik) {
                 char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
                 if (k_to_float) {
@@ -12794,7 +12978,7 @@ void ggml_compute_forward_lightning_indexer(
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
                 // apply mask
-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                dst_row[ik] = score + (r_row ? (ik >= r_row[0] && ik < r_row[1] ? 0.0f : -INFINITY) : GGML_CPU_FP16_TO_FP32(m_row[ik]));
             }
         }
     }

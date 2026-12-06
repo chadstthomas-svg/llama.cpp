@@ -936,11 +936,43 @@ static __device__ __forceinline__ void flash_attn_load_tile(
         KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices);
 }
 
+// TurboQuant K/V reach the MMA kernel as raw bytes: offsets and strides count bytes, the tile loader decodes the blocks
+template <ggml_type type> struct fattn_kv_tbq_byte { uint8_t b; };
+
+static constexpr __host__ __device__ bool ggml_cuda_fattn_kv_is_tbq(const ggml_type type) {
+    return type == GGML_TYPE_TBQ1_0 || type == GGML_TYPE_TBQ2_0 || type == GGML_TYPE_TBQ3_0 || type == GGML_TYPE_TBQ4_0 ||
+           type == GGML_TYPE_TBQG1_0 || type == GGML_TYPE_TBQG2_0;
+}
+
+static constexpr __host__ __device__ int ggml_cuda_fattn_tbq_bits(const ggml_type type) {
+    return type == GGML_TYPE_TBQ1_0 || type == GGML_TYPE_TBQG1_0 ? 1 : type == GGML_TYPE_TBQ2_0 || type == GGML_TYPE_TBQG2_0 ? 2 :
+           type == GGML_TYPE_TBQ3_0 ? 3 : type == GGML_TYPE_TBQ4_0 ? 4 : 0;
+}
+
+// K/V pairs with fused MMA instances, K at no more bits than V (V carries most of the cache's error): both TurboQuant,
+// or a grouped TurboQuant K (head size 256) with a TurboQuant V or, for TBQG1_0, the same grouped type.
+// llama-graph.cpp applies the same rule when it decides whether to dequantize the cache first.
+static constexpr __host__ __device__ bool ggml_cuda_fattn_tbq_pair(const ggml_type type_K, const ggml_type type_V) {
+    const bool gK = type_K == GGML_TYPE_TBQG1_0 || type_K == GGML_TYPE_TBQG2_0;
+    const bool gV = type_V == GGML_TYPE_TBQG1_0 || type_V == GGML_TYPE_TBQG2_0;
+    return ggml_cuda_fattn_kv_is_tbq(type_K) && ggml_cuda_fattn_kv_is_tbq(type_V) &&
+        ggml_cuda_fattn_tbq_bits(type_K) <= ggml_cuda_fattn_tbq_bits(type_V) &&
+        (!gV || type_V == type_K) && !(gV && type_V == GGML_TYPE_TBQG2_0);
+}
+
+// grouped TurboQuant has 256-value blocks: head size 256 only
+static constexpr __host__ __device__ bool ggml_cuda_fattn_tbq_head_ok(const ggml_type type_K, const ggml_type type_V, const int64_t D) {
+    const bool g = type_K == GGML_TYPE_TBQG1_0 || type_K == GGML_TYPE_TBQG2_0 || type_V == GGML_TYPE_TBQG1_0 || type_V == GGML_TYPE_TBQG2_0;
+    return D == 256 || (!g && D == 128);
+}
+
 // Helper function to get a C++ type for calculating pointer offsets from a ggml type:
 template <ggml_type type>
 static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
     if constexpr (type == GGML_TYPE_F16) {
         return half2{};
+    } else if constexpr (ggml_cuda_fattn_kv_is_tbq(type)) {
+        return fattn_kv_tbq_byte<type>{};
     } else {
         static_assert(type == -1, "bad type");
     }

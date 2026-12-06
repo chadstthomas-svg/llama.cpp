@@ -1,0 +1,8 @@
+// TurboQuant K/V instances of the MMA flash attention kernel (see fattn-mma-tbq-load.cuh).
+
+#include "../fattn-mma-f16.cuh"
+
+DECL_FATTN_MMA_F16_CASE(256, 256, 1, 8, GGML_TYPE_TBQG2_0, GGML_TYPE_TBQ2_0);
+DECL_FATTN_MMA_F16_CASE(256, 256, 2, 8, GGML_TYPE_TBQG2_0, GGML_TYPE_TBQ2_0);
+DECL_FATTN_MMA_F16_CASE(256, 256, 4, 8, GGML_TYPE_TBQG2_0, GGML_TYPE_TBQ2_0);
+DECL_FATTN_MMA_F16_CASE(256, 256, 8, 8, GGML_TYPE_TBQG2_0, GGML_TYPE_TBQ2_0);

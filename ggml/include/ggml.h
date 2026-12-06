@@ -260,7 +260,19 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        // KV-cache-only types (never written to GGUF files); ported from the TurboQuant/RotorQuant fork
+        // (Indras-Mirror/llama.cpp-turboq-mtp) for the MB3 low-bit cache track
+        GGML_TYPE_TBQ3_0  = 44, // TurboQuant 3-bit
+        GGML_TYPE_TBQ4_0  = 45, // TurboQuant 4-bit
+        GGML_TYPE_PLANAR3_0 = 46, // PlanarQuant 3-bit: 2D Givens + 2-bit + 1-bit QJL
+        GGML_TYPE_ISO3_0    = 47, // IsoQuant 3-bit: quaternion 4D + 2-bit + 1-bit QJL
+        GGML_TYPE_PLANAR4_0 = 48, // PlanarQuant 4-bit: 2D Givens + 4-bit nibble
+        GGML_TYPE_ISO4_0    = 49, // IsoQuant 4-bit: quaternion 4D + 4-bit nibble
+        GGML_TYPE_TBQ2_0    = 50, // TurboQuant 2-bit (TBQ3_0 rotation, 4-level Lloyd-Max codebook)
+        GGML_TYPE_TBQ1_0    = 51, // TurboQuant 1-bit (TBQ3_0 rotation, sign codes)
+        GGML_TYPE_TBQG1_0   = 52, // grouped TurboQuant ~1 bit: 256 values in a calibrated basis, 4/3/2/1/0 bits by group
+        GGML_TYPE_TBQG2_0   = 53, // grouped TurboQuant ~2 bits
+        GGML_TYPE_COUNT   = 54,
     };
 
     // [TAG_GGML_PREC]
@@ -415,6 +427,7 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_TOP_K_ROWS,
 
         GGML_OP_UNARY,
 
@@ -607,6 +620,7 @@ extern "C" {
     GGML_API size_t  ggml_element_size(const struct ggml_tensor * tensor);
 
     GGML_API bool    ggml_is_quantized(enum ggml_type type);
+    GGML_API bool    ggml_is_rotated_kv_type(enum ggml_type type); // TurboQuant/RotorQuant KV-cache types
     GGML_API bool    ggml_needs_scale(enum ggml_type type);
 
     // TODO: temporary until model loading of ggml examples is refactored
@@ -2516,6 +2530,7 @@ extern "C" {
     // k:       [n_embd_idx, 1,          n_kv,    ne3 ]
     // weights: [n_head_idx, n_batch,    1,       ne3 ] !! prescaled !!
     // mask:    [n_kv,       n_batch,    1,       ne33] !! f16 !!
+    //      or  [2,          n_batch,    1,       ne33] i32: the visible keys [lo, hi) of each row, 0 inside, -inf outside
     // res:     [n_kv,       n_batch,    1,       ne3 ]
     //
     // broadcast:
@@ -2596,6 +2611,38 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // compact form of ggml_top_k_mask for ggml_flash_attn_ext_rows: the kept cells of a group of n_group consecutive
+    // rows as one list, so the attention reads the selected K/V rows without a mask over all n_kv cells
+    //
+    // top_k, score, blocks, extra: as in ggml_top_k_mask (2D: ne2 = ne3 = 1), a cell is kept when it is in [0, n_kv)
+    // res:  [n_rows, ne1/n_group] i32, the distinct kept cells of each group in ascending order, then -1
+    //
+    // n_rows must hold every group's cells (n_group*(n_top*n_blk + n_extra) always does), cells past n_rows are dropped
+    //
+    GGML_API struct ggml_tensor * ggml_top_k_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra,
+            int64_t               n_kv,
+            int                   n_group,
+            int64_t               n_rows);
+
+    // the mask that goes with the lists of ggml_top_k_rows
+    //
+    // rows: [n_rows, ne1/n_group] i32, from ggml_top_k_rows with the same picks
+    // res:  [n_rows, ne1] f16, res[u, i] = 0 when rows[u, i/n_group] is a cell kept by row i, else -inf
+    //
+    GGML_API struct ggml_tensor * ggml_top_k_rows_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * rows,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra,
+            int64_t               n_kv);
 
     // custom operators
 
