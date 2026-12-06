@@ -1,0 +1,142 @@
+name: TurboTerraKV runtime release
+
+# Builds the TurboTerraKV runtime (TurboQuant KV caches, host-mapped KV and QSA indexer caches; see TURBOTERRAKV.md) for the
+# targets terrabeam downloads, with upstream asset names (llama-<tag>-bin-<platform>.tar.gz / .zip), and publishes a GitHub
+# release. Trigger: push a tag matching ttkv-* on the turboterrakv branch. terrabeam falls back to the CUDA 12.8 or CPU build when a platform's
+# exact asset is not in the release.
+on:
+  push:
+    tags: ["ttkv-*"]
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.ref_name }}
+  CMAKE_ARGS: "-DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DGGML_RPC=ON"
+
+jobs:
+  linux-cpu:
+    strategy:
+      matrix:
+        include:
+          - { build: x64, os: ubuntu-22.04 }
+          - { build: arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libssl-dev
+      - name: GCC 14 (24.04)
+        if: ${{ contains(matrix.os, '24.04') }}
+        run: |
+          sudo apt-get install -y gcc-14 g++-14
+          echo "CC=gcc-14" >> "$GITHUB_ENV"; echo "CXX=g++-14" >> "$GITHUB_ENV"
+      - name: Build
+        run: |
+          cmake -B build -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON ${{ env.CMAKE_ARGS }}
+          cmake --build build --config Release -j $(nproc)
+      - name: Pack
+        run: |
+          cp LICENSE ./build/bin/
+          tar -czvf llama-$TAG-bin-ubuntu-${{ matrix.build }}.tar.gz --transform "s,^\.,llama-$TAG," -C ./build/bin .
+      - uses: actions/upload-artifact@v7
+        with:
+          path: llama-${{ env.TAG }}-bin-ubuntu-${{ matrix.build }}.tar.gz
+          archive: false
+
+  linux-cuda:
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.8.2-devel-ubuntu24.04
+    steps:
+      - name: Install git
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git
+      - uses: actions/checkout@v6
+      - name: Dependencies
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev
+      - name: Build
+        run: |
+          cmake -B build -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON -DGGML_CUDA=ON -DGGML_CUDA_NCCL=OFF \
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 -DCMAKE_CUDA_ARCHITECTURES="75-real;80-real;86-real;89-real;90-real;120-real" ${{ env.CMAKE_ARGS }}
+          cmake --build build --config Release -j $(nproc)
+      - name: Pack
+        run: |
+          cp LICENSE ./build/bin/
+          tar -czvf llama-$TAG-bin-ubuntu-cuda-12.8-x64.tar.gz --transform "s,^\.,llama-$TAG," -C ./build/bin .
+          mkdir -p ./cudart
+          cp -L /usr/local/cuda/lib64/libcudart.so.12 /usr/local/cuda/lib64/libcublas.so.12 /usr/local/cuda/lib64/libcublasLt.so.12 ./cudart/
+          tar -czvf cudart-llama-$TAG-bin-ubuntu-cuda-12.8-x64.tar.gz --transform "s,^\.,cudart-llama-$TAG-bin-ubuntu-cuda-12.8-x64," -C ./cudart .
+      - uses: actions/upload-artifact@v7
+        with:
+          path: llama-${{ env.TAG }}-bin-ubuntu-cuda-12.8-x64.tar.gz
+          archive: false
+      - uses: actions/upload-artifact@v7
+        with:
+          path: cudart-llama-${{ env.TAG }}-bin-ubuntu-cuda-12.8-x64.tar.gz
+          archive: false
+
+  macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build
+        run: |
+          cmake -B build -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 -DCMAKE_INSTALL_RPATH='@loader_path' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DLLAMA_BUILD_BORINGSSL=ON ${{ env.CMAKE_ARGS }}
+          cmake --build build --config Release -j $(sysctl -n hw.logicalcpu)
+      - name: Pack
+        run: |
+          cp LICENSE ./build/bin/
+          tar -czvf llama-$TAG-bin-macos-arm64.tar.gz -s ",^\.,llama-$TAG," -C ./build/bin .
+      - uses: actions/upload-artifact@v7
+        with:
+          path: llama-${{ env.TAG }}-bin-macos-arm64.tar.gz
+          archive: false
+
+  windows-cpu:
+    runs-on: windows-2025-vs2026
+    steps:
+      - uses: actions/checkout@v6
+      - name: Ninja + LLVM
+        run: |
+          choco install ninja
+          choco install llvm --version=22.1.8
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+      - name: Build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G "Ninja Multi-Config" -D CMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake ^
+            -DLLAMA_BUILD_BORINGSSL=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON ^
+            -DGGML_OPENMP=ON -DGGML_OPENMP_FETCH=ON %CMAKE_ARGS%
+          cmake --build build --config Release
+      - name: Pack
+        run: 7z a -snl llama-${{ env.TAG }}-bin-win-cpu-x64.zip .\build\bin\Release\*
+      - uses: actions/upload-artifact@v7
+        with:
+          path: llama-${{ env.TAG }}-bin-win-cpu-x64.zip
+          archive: false
+
+  publish:
+    needs: [linux-cpu, linux-cuda, macos-arm64, windows-cpu]
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Release
+        run: |
+          ls -la dist
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "TurboTerraKV runtime $TAG" --notes \
+            "llama.cpp with TurboTerraKV, the KV runtime behind terrabeam and Moon-Beam 3: TurboQuant KV caches (tbq4_0..tbq1_0, grouped tbqg2_0 / tbqg1_0), the KV cache and the QSA indexer cache in host memory read in place by the GPU (LLAMA_KV_HOST, LLAMA_QSA_IDX_HOST). Built for terrabeam: Linux x64 (CPU, CUDA 12.8 for Turing and newer), Linux arm64 (CPU), macOS arm64 (Metal), Windows x64 (CPU). Credits: see TURBOTERRAKV.md (Indras-Mirror turboq-mtp, buun-llama-cpp, TheTom TurboQuant, cafe-llama.cpp, isoquant, llama.cpp). MIT."
