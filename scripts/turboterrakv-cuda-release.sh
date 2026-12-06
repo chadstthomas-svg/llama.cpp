@@ -6,7 +6,7 @@ set -u
 TAG=$1; SRC=${SRC:-$PWD/$TAG-src.tgz}; OUT=${OUT:-$PWD/rel-$TAG}; LOG=${LOG:-$PWD/build_$TAG-cuda.log}; WORK=${WORK:-/tmp/ttkv}
 echo "$(date -u +%FT%TZ) build start on $(hostname), $(nproc) cpus, $(nvcc --version | tail -1)" > $LOG
 export DEBIAN_FRONTEND=noninteractive
-if ! (apt-get update && apt-get install -y --no-install-recommends cmake ninja-build libssl-dev) >> $LOG 2>&1; then
+if ! (apt-get update && apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build libssl-dev) >> $LOG 2>&1; then
   echo "apt failed; cmake from GitHub" >> $LOG
   cd /tmp && python3 -c "import urllib.request; urllib.request.urlretrieve('https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-linux-x86_64.tar.gz', 'cmake.tgz')" 2>>$LOG \
     || wget -q -O cmake.tgz https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-linux-x86_64.tar.gz 2>>$LOG \
