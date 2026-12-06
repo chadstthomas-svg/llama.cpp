@@ -2,7 +2,9 @@ name: TurboTerraKV runtime release
 
 # Builds the TurboTerraKV runtime (TurboQuant KV caches, host-mapped KV and QSA indexer caches; see TURBOTERRAKV.md) for the
 # targets terrabeam downloads, with upstream asset names (llama-<tag>-bin-<platform>.tar.gz / .zip), and publishes a GitHub
-# release. Trigger: push a tag matching ttkv-* on the turboterrakv branch. terrabeam falls back to the CUDA 12.8 or CPU build when a platform's
+# release. Trigger: push a tag matching ttkv-* on the turboterrakv branch. The CUDA 12.8 x64 assets are not built here (six
+# architectures of TurboQuant flash-attention kernels take ~20 h on a 4-core runner): scripts/turboterrakv-cuda-release.sh
+# builds them in nvidia/cuda:12.8.2-devel-ubuntu24.04 on a larger machine, and they are added with `gh release upload`. terrabeam falls back to the CUDA 12.8 or CPU build when a platform's
 # exact asset is not in the release.
 on:
   push:
@@ -48,41 +50,6 @@ jobs:
           path: llama-${{ env.TAG }}-bin-ubuntu-${{ matrix.build }}.tar.gz
           archive: false
 
-  linux-cuda:
-    runs-on: ubuntu-24.04
-    container: nvidia/cuda:12.8.2-devel-ubuntu24.04
-    steps:
-      - name: Install git
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends git
-      - uses: actions/checkout@v6
-      - name: Dependencies
-        run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev
-      - name: Build
-        run: |
-          cmake -B build -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DGGML_BACKEND_DL=ON \
-            -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON -DGGML_CUDA=ON -DGGML_CUDA_NCCL=OFF \
-            -DGGML_CUDA_CCCL_VERSION=v3.4.3 -DCMAKE_CUDA_ARCHITECTURES="75-real;80-real;86-real;89-real;90-real;120-real" ${{ env.CMAKE_ARGS }}
-          cmake --build build --config Release -j $(nproc)
-      - name: Pack
-        run: |
-          cp LICENSE ./build/bin/
-          tar -czvf llama-$TAG-bin-ubuntu-cuda-12.8-x64.tar.gz --transform "s,^\.,llama-$TAG," -C ./build/bin .
-          mkdir -p ./cudart
-          cp -L /usr/local/cuda/lib64/libcudart.so.12 /usr/local/cuda/lib64/libcublas.so.12 /usr/local/cuda/lib64/libcublasLt.so.12 ./cudart/
-          tar -czvf cudart-llama-$TAG-bin-ubuntu-cuda-12.8-x64.tar.gz --transform "s,^\.,cudart-llama-$TAG-bin-ubuntu-cuda-12.8-x64," -C ./cudart .
-      - uses: actions/upload-artifact@v7
-        with:
-          path: llama-${{ env.TAG }}-bin-ubuntu-cuda-12.8-x64.tar.gz
-          archive: false
-      - uses: actions/upload-artifact@v7
-        with:
-          path: cudart-llama-${{ env.TAG }}-bin-ubuntu-cuda-12.8-x64.tar.gz
-          archive: false
-
   macos-arm64:
     runs-on: macos-15
     steps:
@@ -126,7 +93,7 @@ jobs:
           archive: false
 
   publish:
-    needs: [linux-cpu, linux-cuda, macos-arm64, windows-cpu]
+    needs: [linux-cpu, macos-arm64, windows-cpu]
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}

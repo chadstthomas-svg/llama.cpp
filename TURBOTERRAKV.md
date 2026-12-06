@@ -43,7 +43,7 @@ memory, and quantized-block concat / copy.
 
 ## Releases
 
-Tags `ttkv-*` build Linux x64 (CPU, CUDA 12.8 for NVIDIA Turing and newer), Linux arm64, macOS arm64 (Metal) and
-Windows x64, with llama.cpp's asset names, for terrabeam to download (`llama_repo` in a model's `tablinum.json`). The fast
-TurboQuant kernels and the caches in host memory are CUDA; the CPU, arm64, Metal and Windows builds compute the TurboQuant
+Tags `ttkv-*` build Linux x64 (CPU), Linux arm64, macOS arm64 (Metal) and Windows x64 on GitHub; the CUDA 12.8 x64 build
+(NVIDIA Turing and newer) comes from `scripts/turboterrakv-cuda-release.sh` on a larger machine. All use llama.cpp's asset
+names, for terrabeam to download (`llama_repo` in a model's `tablinum.json`). The fast TurboQuant kernels and the caches in host memory are CUDA; the CPU, arm64, Metal and Windows builds compute the TurboQuant
 types on llama.cpp's generic CPU paths (the same answers, slower).
