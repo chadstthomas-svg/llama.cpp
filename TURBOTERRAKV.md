@@ -14,6 +14,10 @@ Built by Tablinum (chadstthomas-svg). MIT, like llama.cpp; a credit is appreciat
 - `LLAMA_QSA_IDX_HOST=1`: the QSA indexer cache in host memory with a pooled-key mirror in VRAM.
 - Quantized-block concat / copy and top-k rows for the indexer.
 
+How well a model takes a low-bit cache depends on the model: Moon-Beam 3 keeps its recall at 2 bits, while a small model
+such as Qwen3-0.6B already drifts with llama.cpp's q8_0 cache. Check a model (perplexity / KLD, or its own benchmark) before
+relying on it; terrabeam picks these caches on its own only for models whose manifest lists them.
+
 Measured with Moon-Beam 3 IQ1_S on one RTX A2000 12 GB (Staircase benchmark, 1M tokens): `tbq4_0` 85% (91% with
 terrabeam's ledger), the same sums as `q4_0`, 47 tokens/s decode; `tbq2_0` 81%.
 
@@ -40,5 +44,6 @@ memory, and quantized-block concat / copy.
 ## Releases
 
 Tags `ttkv-*` build Linux x64 (CPU, CUDA 12.8 for NVIDIA Turing and newer), Linux arm64, macOS arm64 (Metal) and
-Windows x64, with llama.cpp's asset names, for terrabeam to download (`llama_repo` in a model's `tablinum.json`). The
-low-bit caches and host caches run on CUDA; other backends run the upstream cache types.
+Windows x64, with llama.cpp's asset names, for terrabeam to download (`llama_repo` in a model's `tablinum.json`). The fast
+TurboQuant kernels and the caches in host memory are CUDA; the CPU, arm64, Metal and Windows builds compute the TurboQuant
+types on llama.cpp's generic CPU paths (the same answers, slower).
