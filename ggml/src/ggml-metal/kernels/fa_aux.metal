@@ -2,18 +2,27 @@
 #include "dequantize.h"
 #include "tbq4.h"
 
-static void dequantize_tbq4_block(device const block_tbq4_0 * src, device half * dst) {
-    float values[QK_TBQ4];
-    for (uint i = 0; i < QK_TBQ4; ++i) {
+// One SIMD group expands one 128-value block. The five low Hadamard
+// stages exchange lanes, and the two high stages operate within each lane.
+static void dequantize_tbq4_block(device const block_tbq4_0 * src, device half * dst, ushort lane) {
+    float4 values;
+    for (ushort k = 0; k < 4; ++k) {
+        const ushort i = lane + k*N_SIMDWIDTH;
         const uint code = (src->qs[i / 2] >> (4 * (i % 2))) & 15;
-        values[i] = turboq_fwht_centroids_4bit[code] * turboq_wht_signs2[i];
+        values[k] = turboq_fwht_centroids_4bit[code] * turboq_wht_signs2[i];
     }
+    for (ushort h = 1; h < N_SIMDWIDTH; h *= 2) {
+        const float4 partner = simd_shuffle_xor(values, h);
+        values = (lane & h) ? partner - values : values + partner;
+    }
+    const float4 pairs(values.x + values.y, values.x - values.y,
+                       values.z + values.w, values.z - values.w);
+    values = float4(pairs.xy + pairs.zw, pairs.xy - pairs.zw);
 
-    metal_tbq4_fwht(values);
-
-    const float scale = float(src->d);
-    for (uint i = 0; i < QK_TBQ4; ++i) {
-        dst[i] = half(values[i] * turboq_wht_signs1[i] * scale);
+    constexpr float inv_sqrt_128 = 0.08838834764831845f;
+    for (ushort k = 0; k < 4; ++k) {
+        const ushort i = lane + k*N_SIMDWIDTH;
+        dst[i] = half(values[k] * inv_sqrt_128 * turboq_wht_signs1[i] * float(src->d));
     }
 }
 
@@ -22,7 +31,11 @@ kernel void kernel_flash_attn_ext_kv_tbq4_0_f16(
         constant ggml_metal_kargs_flash_attn_ext_kv_f16 & args,
         device const char * src,
         device half * dst,
-        uint gid [[thread_position_in_grid]]) {
+        uint group [[threadgroup_position_in_grid]],
+        ushort simd_id [[simdgroup_index_in_threadgroup]],
+        ushort groups_per_threadgroup [[simdgroups_per_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint gid = group*groups_per_threadgroup + simd_id;
     if (gid >= uint(args.nblocks)) {
         return;
     }
@@ -35,25 +48,25 @@ kernel void kernel_flash_attn_ext_kv_tbq4_0_f16(
     const uint i3 = row / args.ne2;
     const uint64_t offset = (gid % blocks_per_row)*args.nb0 + i1*args.nb1 + i2*args.nb2 + i3*args.nb3;
 
-    dequantize_tbq4_block((device const block_tbq4_0 *) (src + offset), dst + uint64_t(gid)*QK_TBQ4);
+    dequantize_tbq4_block((device const block_tbq4_0 *) (src + offset), dst + uint64_t(gid)*QK_TBQ4, lane);
 }
 
 static void gather_tbq4_row(
         device const char * src, device half * dst, int64_t row, int64_t dst_row,
         int64_t n_rows, int64_t width, int64_t heads,
-        uint64_t row_stride, uint64_t head_stride, uint thread_id, uint n_threads) {
+        uint64_t row_stride, uint64_t head_stride, ushort group_id, ushort n_groups, ushort lane) {
     const int64_t blocks_per_head = width / QK_TBQ4;
-    for (int64_t i = thread_id; i < heads*blocks_per_head; i += n_threads) {
+    for (int64_t i = group_id; i < heads*blocks_per_head; i += n_groups) {
         const int64_t head = i / blocks_per_head;
         const int64_t block = i % blocks_per_head;
         device half * out = dst + ((head*n_rows + dst_row)*blocks_per_head + block)*QK_TBQ4;
         if (row < 0) {
-            for (uint j = 0; j < QK_TBQ4; ++j) {
+            for (uint j = lane; j < QK_TBQ4; j += N_SIMDWIDTH) {
                 out[j] = half(0);
             }
         } else {
             device const block_tbq4_0 * in = (device const block_tbq4_0 *) (src + row*row_stride + head*head_stride);
-            dequantize_tbq4_block(in + block, out);
+            dequantize_tbq4_block(in + block, out, lane);
         }
     }
 }
@@ -66,18 +79,19 @@ kernel void kernel_flash_attn_ext_rows_tbq4_0(
         device const int * rows,
         device char * dst,
         uint3 group [[threadgroup_position_in_grid]],
-        ushort tid [[thread_index_in_threadgroup]],
+        ushort group_id [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
         ushort3 threads [[threads_per_threadgroup]]) {
     const int64_t dst_row = group.x;
     const int64_t stream = group.y;
     const int64_t row = rows[dst_row + stream*args.ne11];
     const int64_t stream_stride = stream*args.ne_12_2*args.ne11;
     device half * k_dst = (device half *) dst + stream_stride*args.ne10;
-    gather_tbq4_row(k_src, k_dst, row, dst_row, args.ne11, args.ne10, args.ne_12_2, args.nb11, args.nb12, tid, threads.x);
+    gather_tbq4_row(k_src, k_dst, row, dst_row, args.ne11, args.ne10, args.ne_12_2, args.nb11, args.nb12, group_id, threads.x/N_SIMDWIDTH, lane);
 
     if (args.ne20 != 0) { // zero means V is a view of K
         device half * v_dst = (device half *) (dst + args.v_off) + stream_stride*args.ne20;
-        gather_tbq4_row(v_src, v_dst, row, dst_row, args.ne11, args.ne20, args.ne_12_2, args.nb21, args.nb22, tid, threads.x);
+        gather_tbq4_row(v_src, v_dst, row, dst_row, args.ne11, args.ne20, args.ne_12_2, args.nb21, args.nb22, group_id, threads.x/N_SIMDWIDTH, lane);
     }
 }
 
