@@ -954,6 +954,7 @@ static ggml_backend_dev_t ggml_backend_metal_reg_device_get(ggml_backend_reg_t r
 }
 
 static ggml_backend_feature g_ggml_backend_metal_features[] = {
+    { "KV_CACHE_TBQ4", "1" },
 #if defined(GGML_METAL_EMBED_LIBRARY)
     { "EMBED_LIBRARY", "1" },
 #endif

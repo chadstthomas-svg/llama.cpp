@@ -1197,7 +1197,17 @@ void common_print_available_devices() {
     for (auto * dev : devices) {
         size_t free, total;
         ggml_backend_dev_memory(dev, &free, &total);
-        printf("  %s: %s (%zu MiB, %zu MiB free)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), total / MiB, free / MiB);
+        printf("  %s: %s (%zu MiB, %zu MiB free)", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), total / MiB, free / MiB);
+        auto reg = ggml_backend_dev_backend_reg(dev);
+        auto get_features = (ggml_backend_get_features_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_features");
+        auto features = get_features ? get_features(reg) : nullptr;
+        if (features && features[0].name) {
+            printf("; features:");
+            for (auto feature = features; feature->name; ++feature) {
+                printf(" %s=%s", feature->name, feature->value ? feature->value : "");
+            }
+        }
+        printf("\n");
     }
 }
 
