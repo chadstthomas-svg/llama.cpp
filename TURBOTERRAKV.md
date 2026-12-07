@@ -47,7 +47,10 @@ Use a Metal build with flash attention enabled and both cache types set to `tbq4
 writes the packed 128-value TBQ4 blocks using the same codebook and rotation as the existing
 CPU implementation. Dense attention stages the cache in F16 scratch space. With Qwen Sparse
 Attention row lists, the gather converts only the selected rows and hands them to the existing
-F16 attention kernels.
+F16 attention kernels. On a 16 GiB M4, Moon-Beam 3 IQ1_S completed an 8,192-token prompt in a
+128K allocation with a batch size of 512 and a microbatch of 64 (`-b 512 -ub 64`). Larger
+microbatches can exhaust memory during Metal scratch allocation. The smoke test did not fill
+the entire allocation.
 
 This path supports symmetric TBQ4. For lower-bit TBQ caches on Metal, use explicit CPU cache
 placement with `--no-kv-offload` where supported. It can be considerably slower. CUDA's
@@ -55,9 +58,10 @@ specialized host-mapped KV path remains CUDA-specific.
 
 The [Apple integration survey](https://medium.com/@michael.hannecke/turboquant-on-apple-macos-five-integration-paths-for-local-kv-cache-compression-42e83959d414)
 and [sharpner/turboquant-mlx](https://github.com/sharpner/turboquant-mlx) motivate keeping the cache
-packed until attention reads it. For a follow-up, the existing TurboTerraKV CUDA implementation
-provides the compatible reference for rotating Q and the output once and decoding the packed
-K/V tiles inside attention. That would remove the remaining F16 staging.
+packed until attention reads it. For fused decode, the existing TurboTerraKV CUDA implementation
+provides the codec reference. [TheTom's llama.cpp Metal implementation](https://github.com/TheTom/llama-cpp-turboquant/tree/feature/turboquant-kv-cache)
+provides an implementation reference for keeping K/V packed during attention and rotating Q
+and the output once per head.
 
 ## Releases
 

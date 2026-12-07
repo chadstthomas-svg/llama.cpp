@@ -1790,7 +1790,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     case GGML_TYPE_Q5_0:
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
+                        break;
                     case GGML_TYPE_TBQ4_0:
+                        if (kv_rows->ne[0] % OP_FLASH_ATTN_EXT_NCPSG != 0) {
+                            return false;
+                        }
                         break;
                     default:
                         return false;
