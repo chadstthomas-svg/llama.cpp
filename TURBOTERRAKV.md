@@ -41,9 +41,31 @@ New here: the 2-bit and 1-bit types (tbq2_0, tbq1_0), grouped types with calibra
 K:V pairs, flash-attention tile loaders that read every TBQ type in place, the KV and QSA indexer caches in mapped host
 memory, and quantized-block concat / copy.
 
+## Apple Silicon TBQ4
+
+Use a Metal build with flash attention enabled and both cache types set to `tbq4_0`. Metal
+writes the packed 128-value TBQ4 blocks using the same codebook and rotation as the existing
+CPU implementation. Dense attention stages the cache in F16 scratch space. With Qwen Sparse
+Attention row lists, the gather converts only the selected rows and hands them to the existing
+F16 attention kernels. On a 16 GiB M4, Moon-Beam 3 IQ1_S completed an 8,192-token prompt in a
+128K allocation with a batch size of 512 and a microbatch of 64 (`-b 512 -ub 64`). Larger
+microbatches can exhaust memory during Metal scratch allocation. The smoke test did not fill
+the entire allocation.
+
+This path supports symmetric TBQ4. For lower-bit TBQ caches on Metal, use explicit CPU cache
+placement with `--no-kv-offload` where supported. It can be considerably slower. CUDA's
+specialized host-mapped KV path remains CUDA-specific.
+
+The [Apple integration survey](https://medium.com/@michael.hannecke/turboquant-on-apple-macos-five-integration-paths-for-local-kv-cache-compression-42e83959d414)
+and [sharpner/turboquant-mlx](https://github.com/sharpner/turboquant-mlx) motivate keeping the cache
+packed until attention reads it. For fused decode, the existing TurboTerraKV CUDA implementation
+provides the codec reference. [TheTom's llama.cpp Metal implementation](https://github.com/TheTom/llama-cpp-turboquant/tree/feature/turboquant-kv-cache)
+provides an implementation reference for keeping K/V packed during attention and rotating Q
+and the output once per head.
+
 ## Releases
 
 Tags `ttkv-*` build Linux x64 (CPU), Linux arm64, macOS arm64 (Metal) and Windows x64 on GitHub; the CUDA 12.8 x64 build
 (NVIDIA Turing and newer) comes from `scripts/turboterrakv-cuda-release.sh` on a larger machine. All use llama.cpp's asset
-names, for terrabeam to download (`llama_repo` in a model's `tablinum.json`). The fast TurboQuant kernels and the caches in host memory are CUDA; the CPU, arm64, Metal and Windows builds compute the TurboQuant
-types on llama.cpp's generic CPU paths (the same answers, slower).
+names, for terrabeam to download (`llama_repo` in a model's `tablinum.json`). CUDA provides fused TurboQuant attention
+and host-mapped caches. Metal provides the symmetric TBQ4 path described above.

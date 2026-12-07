@@ -2047,7 +2047,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_r
         const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
-    const char * base = "kernel_flash_attn_ext_rows";
+    const char * base = op->src[1]->type == GGML_TYPE_TBQ4_0 ?
+        "kernel_flash_attn_ext_rows_tbq4_0" : "kernel_flash_attn_ext_rows";
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
     if (!res.pipeline) {

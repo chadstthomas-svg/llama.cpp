@@ -3322,6 +3322,10 @@ bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
     const int64_t ne01 = op->src[0]->ne[1]; // batch size
 
     // use vec kernel if the batch size is small and if the head size is supported
+    // The TBQ4 row-list shim gathers into F16 before dispatching the tiled kernel.
+    if (op->src[5] != nullptr && op->src[1]->type == GGML_TYPE_TBQ4_0) {
+        return false;
+    }
     return (ne01 < 20) && (ne00 % 32 == 0);
 }
 
@@ -3329,6 +3333,10 @@ bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
 // dequantize the quantized KV cache to F16 before running the F16 flash attention kernels
 static bool ggml_metal_op_flash_attn_ext_use_kv_f16(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    if (op->src[1]->type == GGML_TYPE_TBQ4_0) {
+        return true;
+    }
 
     // depending on compute/bandwidth ratio, dequant to f16 kv is not always beneficial
     // ref: https://github.com/ggml-org/llama.cpp/pull/27390#issuecomment-5355152767
@@ -3611,6 +3619,11 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
 size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
+    // The TBQ4 sparse gather expands only selected rows, directly into row scratch.
+    if (op->src[5] != nullptr && op->src[1]->type == GGML_TYPE_TBQ4_0) {
+        return 0;
+    }
+
     // note: always reserve the temp buffer to avoid graph reallocations
     //if (!ggml_metal_op_flash_attn_ext_use_kv_f16(op)) {
     //    return 0;
@@ -3781,8 +3794,10 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     // attends over it with the F16 kernel - quantized KV is first dequantized with the F16 pass
     const bool rows_gather = has_rows && !use_vec;
 
-    // the vec kernels dequantize the KV inline; no need for the F16 dequant pass in the sparse path
-    const bool dequant_kv = !use_sparse && (rows_gather ?
+    // The TBQ4 gather dequantizes selected rows itself. Other gathered quantized
+    // formats still use a separate F16 conversion pass.
+    const bool gather_tbq4 = rows_gather && op->src[1]->type == GGML_TYPE_TBQ4_0;
+    const bool dequant_kv = !use_sparse && !gather_tbq4 && (rows_gather ?
         ggml_is_quantized(op->src[1]->type) : ggml_metal_op_flash_attn_ext_use_kv_f16(op));
 
     const bool use_kv_f16 = !use_sparse && (rows_gather ? true : dequant_kv);
