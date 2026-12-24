@@ -3836,6 +3836,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_kv_f16(lib, op);
         const int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), 256);
 
+        // Each TBQ4 block uses one SIMD group for the inverse Hadamard transform.
+        const int blocks_per_group = op->src[1]->type == GGML_TYPE_TBQ4_0 ? nth/32 : nth;
+
         // K
         ggml_metal_kargs_flash_attn_ext_kv_f16 args_k = {
             /*.ne0    =*/ ne10,
@@ -3854,7 +3857,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_src1,        1);
         ggml_metal_encoder_set_buffer  (enc, bid_kv_f16, 2);
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, (nblocks1 + nth - 1)/nth, 1, 1, nth, 1, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, 1 + (nblocks1 - 1)/blocks_per_group, 1, 1, nth, 1, 1);
 
         // V (skip when V is a view of K: the dequantized V is a view of the dequantized K)
         if (!v_is_view_of_k) {
@@ -3879,7 +3882,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (enc, bid_src2,        1);
             ggml_metal_encoder_set_buffer  (enc, bid_v_f16,       2);
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, (nblocks2 + nth - 1)/nth, 1, 1, nth, 1, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, 1 + (nblocks2 - 1)/blocks_per_group, 1, 1, nth, 1, 1);
         }
 
         // the pad and attention kernels read the dequantized KV
