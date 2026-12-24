@@ -954,6 +954,8 @@ static ggml_backend_dev_t ggml_backend_metal_reg_device_get(ggml_backend_reg_t r
 }
 
 static ggml_backend_feature g_ggml_backend_metal_features[] = {
+    // Keep this optional entry first so the registry can omit it without mutating the list.
+    { "KV_CACHE_TBQ4", "1" },
 #if defined(GGML_METAL_EMBED_LIBRARY)
     { "EMBED_LIBRARY", "1" },
 #endif
@@ -961,9 +963,18 @@ static ggml_backend_feature g_ggml_backend_metal_features[] = {
 };
 
 static ggml_backend_feature * ggml_backend_metal_get_features(ggml_backend_reg_t reg) {
-    return g_ggml_backend_metal_features;
+    // Features are registry-wide. TBQ4 flash attention requires SIMD-group matrix
+    // multiplication on every device that the registry can select.
+    const size_t count = ggml_backend_metal_reg_device_count(reg);
+    for (size_t i = 0; i < count; ++i) {
+        auto * dev = ggml_backend_metal_reg_device_get(reg, i);
+        auto * ctx = (ggml_metal_device_t) dev->context;
+        if (!ctx || !ggml_metal_device_get_props(ctx)->has_simdgroup_mm) {
+            return g_ggml_backend_metal_features + 1;
+        }
+    }
 
-    GGML_UNUSED(reg);
+    return g_ggml_backend_metal_features + (count == 0);
 }
 
 // test/tune-only override for the FA vec (Q, NE) selection, reached via proc_address.
