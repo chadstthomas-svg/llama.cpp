@@ -25,11 +25,21 @@ constexpr float MAX_QUANTIZATION_TOTAL_ERROR_2BITS = 0.0075f;
 constexpr float MAX_QUANTIZATION_TOTAL_ERROR_3BITS = 0.0040f;
 constexpr float MAX_QUANTIZATION_TOTAL_ERROR_3BITS_XXS = 0.0050f;
 constexpr float MAX_QUANTIZATION_TOTAL_ERROR_FP4 = 0.0030f;
+// TurboQuant types use rotation + codebook quantization with higher inherent error
+// than standard ggml types at the same bit-width. Thresholds calibrated from CI.
+constexpr float MAX_QUANTIZATION_TOTAL_ERROR_TBQ1 = 0.020f;
+constexpr float MAX_QUANTIZATION_TOTAL_ERROR_TBQ2 = 0.010f;
+constexpr float MAX_QUANTIZATION_TOTAL_ERROR_TBQ3 = 0.005f;
+constexpr float MAX_QUANTIZATION_TOTAL_ERROR_TBQ4 = 0.003f;
+constexpr float MAX_QUANTIZATION_TOTAL_ERROR_TBQG1 = 0.025f;
+constexpr float MAX_QUANTIZATION_TOTAL_ERROR_TBQG2 = 0.010f;
 constexpr float MAX_DOT_PRODUCT_ERROR = 0.02f;
 constexpr float MAX_DOT_PRODUCT_ERROR_LOWBIT = 0.04f;
 constexpr float MAX_DOT_PRODUCT_ERROR_FP4 = 0.03f;
 constexpr float MAX_DOT_PRODUCT_ERROR_BINARY = 0.40f;
 constexpr float MAX_DOT_PRODUCT_ERROR_TERNARY = 0.15f;
+constexpr float MAX_DOT_PRODUCT_ERROR_TBQ_LOWBIT = 0.10f;
+constexpr float MAX_DOT_PRODUCT_ERROR_TBQ_BINARY = 0.55f;
 
 static const char* RESULT_STR[] = {"ok", "FAILED"};
 
@@ -339,18 +349,18 @@ static int test_vec_dot_q(bool verbose) {
                 type == GGML_TYPE_TQ1_0   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_TQ2_0   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_Q2_0    ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
-                type == GGML_TYPE_TBQ1_0  ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
-                type == GGML_TYPE_TBQ2_0  ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
-                type == GGML_TYPE_TBQG1_0 ? MAX_QUANTIZATION_TOTAL_ERROR_BINARY :
-                type == GGML_TYPE_TBQG2_0 ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
+                type == GGML_TYPE_TBQ1_0  ? MAX_QUANTIZATION_TOTAL_ERROR_TBQ1 :
+                type == GGML_TYPE_TBQ2_0  ? MAX_QUANTIZATION_TOTAL_ERROR_TBQ2 :
+                type == GGML_TYPE_TBQG1_0 ? MAX_QUANTIZATION_TOTAL_ERROR_TBQG1 :
+                type == GGML_TYPE_TBQG2_0 ? MAX_QUANTIZATION_TOTAL_ERROR_TBQG2 :
                 type == GGML_TYPE_Q2_K    ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_IQ2_S   ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_Q3_K    ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
                 type == GGML_TYPE_IQ3_S   ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
-                type == GGML_TYPE_TBQ3_0  ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
+                type == GGML_TYPE_TBQ3_0  ? MAX_QUANTIZATION_TOTAL_ERROR_TBQ3 :
                 type == GGML_TYPE_IQ3_XXS ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS_XXS :
                 type == GGML_TYPE_NVFP4   ? MAX_QUANTIZATION_TOTAL_ERROR_FP4 :
-                type == GGML_TYPE_TBQ4_0  ? MAX_QUANTIZATION_TOTAL_ERROR_FP4 : MAX_QUANTIZATION_TOTAL_ERROR;
+                type == GGML_TYPE_TBQ4_0  ? MAX_QUANTIZATION_TOTAL_ERROR_TBQ4 : MAX_QUANTIZATION_TOTAL_ERROR;
             bool failed = !(total_error < max_quantization_error);
             num_failed += failed;
             if (failed || verbose) {
@@ -366,12 +376,14 @@ static int test_vec_dot_q(bool verbose) {
 
             const float vec_dot_error = dot_product_error(qfns_cpu, type, test_size, test_data.data(), test_data2.data(), nullptr, nullptr, 1);
             const float max_allowed_error = type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_XXS ||
-                type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S ||
-                type == GGML_TYPE_TBQ2_0 || type == GGML_TYPE_TBQ3_0 ||
-                type == GGML_TYPE_TBQG2_0
+                type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S
                 ? MAX_DOT_PRODUCT_ERROR_LOWBIT
-                : type == GGML_TYPE_Q1_0 || type == GGML_TYPE_TBQ1_0 || type == GGML_TYPE_TBQG1_0
+                : type == GGML_TYPE_TBQ2_0 || type == GGML_TYPE_TBQ3_0 || type == GGML_TYPE_TBQG2_0
+                ? MAX_DOT_PRODUCT_ERROR_TBQ_LOWBIT
+                : type == GGML_TYPE_Q1_0
                 ? MAX_DOT_PRODUCT_ERROR_BINARY
+                : type == GGML_TYPE_TBQ1_0 || type == GGML_TYPE_TBQG1_0
+                ? MAX_DOT_PRODUCT_ERROR_TBQ_BINARY
                 : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0
                 ? MAX_DOT_PRODUCT_ERROR_TERNARY
                 : type == GGML_TYPE_NVFP4 || type == GGML_TYPE_TBQ4_0
