@@ -310,8 +310,30 @@ if (GGML_OPENMP_FETCH)
         file(SHA256 "${GGML_OPENMP_LICENSE}" GGML_OPENMP_LICENSE_ACTUAL_SHA256)
     endif()
     if (NOT GGML_OPENMP_LICENSE_ACTUAL_SHA256 STREQUAL GGML_OPENMP_LICENSE_SHA256)
-        file(DOWNLOAD "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-${GGML_OPENMP_LLVM_VERSION}/openmp/LICENSE.TXT" "${GGML_OPENMP_LICENSE}"
-            EXPECTED_HASH "SHA256=${GGML_OPENMP_LICENSE_SHA256}")
+        # Check the transfer status before hashing so an HTTP error can fall back to the official GitHub API.
+        set(GGML_OPENMP_LICENSE_TEMP "${GGML_OPENMP_LICENSE}.tmp")
+        file(DOWNLOAD "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-${GGML_OPENMP_LLVM_VERSION}/openmp/LICENSE.TXT" "${GGML_OPENMP_LICENSE_TEMP}"
+            TLS_VERIFY ON TIMEOUT 30 STATUS GGML_OPENMP_LICENSE_RAW_STATUS)
+        list(GET GGML_OPENMP_LICENSE_RAW_STATUS 0 GGML_OPENMP_LICENSE_RESULT)
+        if (NOT GGML_OPENMP_LICENSE_RESULT EQUAL 0)
+            file(REMOVE "${GGML_OPENMP_LICENSE_TEMP}")
+            file(DOWNLOAD "https://api.github.com/repos/llvm/llvm-project/contents/openmp/LICENSE.TXT?ref=llvmorg-${GGML_OPENMP_LLVM_VERSION}" "${GGML_OPENMP_LICENSE_TEMP}"
+                HTTPHEADER "Accept: application/vnd.github.raw+json"
+                TLS_VERIFY ON TIMEOUT 30 STATUS GGML_OPENMP_LICENSE_API_STATUS)
+            list(GET GGML_OPENMP_LICENSE_API_STATUS 0 GGML_OPENMP_LICENSE_RESULT)
+            if (NOT GGML_OPENMP_LICENSE_RESULT EQUAL 0)
+                list(GET GGML_OPENMP_LICENSE_RAW_STATUS 1 GGML_OPENMP_LICENSE_RAW_ERROR)
+                list(GET GGML_OPENMP_LICENSE_API_STATUS 1 GGML_OPENMP_LICENSE_API_ERROR)
+                file(REMOVE "${GGML_OPENMP_LICENSE_TEMP}")
+                message(FATAL_ERROR "Failed to download LLVM OpenMP license (raw: ${GGML_OPENMP_LICENSE_RAW_ERROR}; API: ${GGML_OPENMP_LICENSE_API_ERROR})")
+            endif()
+        endif()
+        file(SHA256 "${GGML_OPENMP_LICENSE_TEMP}" GGML_OPENMP_LICENSE_ACTUAL_SHA256)
+        if (NOT GGML_OPENMP_LICENSE_ACTUAL_SHA256 STREQUAL GGML_OPENMP_LICENSE_SHA256)
+            file(REMOVE "${GGML_OPENMP_LICENSE_TEMP}")
+            message(FATAL_ERROR "LLVM OpenMP license SHA256 mismatch: expected ${GGML_OPENMP_LICENSE_SHA256}, got ${GGML_OPENMP_LICENSE_ACTUAL_SHA256}")
+        endif()
+        file(RENAME "${GGML_OPENMP_LICENSE_TEMP}" "${GGML_OPENMP_LICENSE}")
     endif()
 
     if (COMMAND license_add_file)
