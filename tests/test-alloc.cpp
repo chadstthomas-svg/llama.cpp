@@ -5,6 +5,8 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -21,6 +23,7 @@ struct dummy_backend_context {
     ggml_backend_device                device;
     ggml_backend                       backend;
     std::vector<ggml_backend_buffer_t> buffers;
+    size_t alloc_calls = 0;
 
     bool custom_alloc_buffer_n_called   = false;
     bool custom_get_alloc_size_n_called = false;
@@ -44,6 +47,7 @@ static ggml_backend_buffer_t dummy_backend_buffer_type_alloc_buffer(ggml_backend
     dummy_backend_context * ctx    = (dummy_backend_context *) buft->context;
     ggml_backend_buffer_t & buffer = ctx->buffers.emplace_back();
     buffer                         = ggml_backend_buffer_init(buft, ctx->buffer_interface, ctx, size);
+    ctx->alloc_calls++;
     return buffer;
 }
 
@@ -1191,6 +1195,101 @@ static void test_view_init_after_max_size_split() {
     GGML_ASSERT(view1->view_src == parent);
 }
 
+// Expected-abort subprocess cases use a callback so a real scheduler assertion, not an arbitrary crash,
+// is the only successful outcome. Also verify whether the backing buffers were allocated.
+static dummy_backend_context * abort_backend;
+static size_t abort_alloc_calls;
+static bool abort_expect_growth;
+
+static void sched_replan_abort_callback(const char * message) {
+    const bool grew = abort_backend->alloc_calls > abort_alloc_calls;
+    const bool expected = std::strstr(message, "unexpected graph reallocation") && grew == abort_expect_growth;
+    if (!expected) {
+        fprintf(stderr, "Unexpected replan abort: %s (grew=%d, expected=%d)\n", message, grew, abort_expect_growth);
+    }
+    std::exit(expected ? 0 : 1);
+}
+
+static int test_sched_replan(const char * mode) {
+    dummy_backend backend_0 = dummy_backend_init(SIZE_MAX);
+    dummy_backend backend_1 = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t             backends[2] = { &backend_0.context->backend, &backend_1.context->backend };
+    ggml_backend_buffer_type_t bufts[2]    = { &backend_0.buffer_type,      &backend_1.buffer_type      };
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, 16, false, false));
+
+    auto run_graph = [&](size_t n_elems, bool extra_node, bool reserve, int backend_id = 0) {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        (void) graph;
+        ggml_tensor * in = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_elems);
+        ggml_set_input(in);
+        ggml_tensor * out = ggml_scale(ctx, in, 2.0f);
+        if (extra_node) {
+            out = ggml_scale(ctx, out, 3.0f);
+        }
+        ggml_set_output(out);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 16, false);
+        ggml_build_forward_expand(gf, out);
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_set_tensor_backend(sched.get(), out, backends[backend_id]);
+        GGML_ASSERT(reserve ? ggml_backend_sched_reserve(sched.get(), gf) : ggml_backend_sched_alloc_graph(sched.get(), gf));
+    };
+
+    auto expect_abort = [&](bool growth) {
+        abort_backend = backend_0.context.get();
+        abort_alloc_calls = abort_backend->alloc_calls;
+        abort_expect_growth = growth;
+        ggml_set_abort_callback(sched_replan_abort_callback);
+    };
+
+    // The initial plan reserves a large graph. A smaller topology replaces it without reallocating the buffer.
+    run_graph(512, true, true);
+    const size_t reserved = backend_0.context->allocated_total();
+    const size_t alloc_calls = backend_0.context->alloc_calls;
+    const auto buffers = backend_0.context->buffers;
+
+    if (std::strcmp(mode, "switch") == 0) {
+        run_graph(128, true, false, 1);
+        run_graph(128, true, false);
+        run_graph(256, true, false);
+        GGML_ASSERT(backend_0.context->allocated_total() == reserved);
+        GGML_ASSERT(backend_0.context->alloc_calls == alloc_calls);
+        GGML_ASSERT(backend_0.context->buffers == buffers);
+        return 0;
+    }
+
+    if (std::strcmp(mode, "strict") == 0) {
+        expect_abort(false);
+        run_graph(128, false, false);
+        return 1;
+    }
+
+    run_graph(128, false, false);
+    GGML_ASSERT(backend_0.context->allocated_total() == reserved);
+    GGML_ASSERT(backend_0.context->alloc_calls == alloc_calls);
+
+    if (std::strcmp(mode, "growth") == 0) {
+        expect_abort(true);
+        run_graph(2048, false, false);
+        return 1;
+    }
+    if (std::strcmp(mode, "reset") == 0) {
+        run_graph(128, false, true);
+        expect_abort(false);
+        run_graph(256, false, false);
+        return 1;
+    }
+    if (std::strcmp(mode, "reuse") != 0) {
+        return 1;
+    }
+
+    // Same topology, larger tensors: the old plan no longer fits, but no backing allocation is needed.
+    run_graph(256, false, false);
+    GGML_ASSERT(backend_0.context->allocated_total() == reserved);
+    GGML_ASSERT(backend_0.context->alloc_calls == alloc_calls);
+    GGML_ASSERT(backend_0.context->buffers == buffers);
+    return 0;
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -1198,7 +1297,10 @@ static void run(const char * name, void (*f)()) {
     printf("PASSED\n");
 }
 
-int main() {
+int main(int argc, char ** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--sched-replan") == 0) {
+        return test_sched_replan(argv[2]);
+    }
     run("test_max_size_too_many_tensors", test_max_size_too_many_tensors);
     run("test_max_size_tensor_too_large", test_max_size_tensor_too_large);
     run("test_tensor_larger_than_max_size", test_tensor_larger_than_max_size);

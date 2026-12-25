@@ -442,6 +442,15 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 
     # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
+    foreach(mode reuse switch growth reset strict)
+        llama_test(test-alloc NAME test-sched-replan-${mode} LABEL "main behavior backend" ARGS --sched-replan ${mode})
+        if (mode STREQUAL "strict")
+            set(realloc_debug 2)
+        else()
+            set(realloc_debug 1)
+        endif()
+        set_tests_properties(test-sched-replan-${mode} PROPERTIES ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=${realloc_debug}")
+    endforeach()
 endif()
 
 llama_build(test-export-graph-ops.cpp)
