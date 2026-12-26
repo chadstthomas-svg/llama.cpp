@@ -31,6 +31,23 @@ constexpr float MAX_DOT_PRODUCT_ERROR_FP4 = 0.03f;
 constexpr float MAX_DOT_PRODUCT_ERROR_BINARY = 0.40f;
 constexpr float MAX_DOT_PRODUCT_ERROR_TERNARY = 0.15f;
 
+// Loss bounds for the 4096-value cosine pair in test_vec_dot_q, not general error guarantees.
+// Values were checked against dense signed Hadamard transforms and scalar codebook lookup.
+// Grouped types instead code the input directly and drop the last 112 or 8 values per block.
+struct tbq_loss_bound {
+    ggml_type type;
+    float reconstruction;
+    float dot;
+};
+static constexpr tbq_loss_bound tbq_bounds[] = {
+    {GGML_TYPE_TBQ1_0,  0.015f,  0.23f},
+    {GGML_TYPE_TBQ2_0,  0.0085f, 0.08f},
+    {GGML_TYPE_TBQ3_0,  0.0045f, MAX_DOT_PRODUCT_ERROR},
+    {GGML_TYPE_TBQ4_0,  0.0022f, MAX_DOT_PRODUCT_ERROR},
+    {GGML_TYPE_TBQG1_0, 0.017f,  0.50f},
+    {GGML_TYPE_TBQG2_0, 0.009f,  MAX_DOT_PRODUCT_ERROR},
+};
+
 static const char* RESULT_STR[] = {"ok", "FAILED"};
 
 
@@ -89,7 +106,7 @@ static float dot_product(const float * a1, const float * a2, size_t test_size) {
 static float dot_product_error(const ggml_type_traits_cpu * qfns_cpu, ggml_type src0_type, size_t test_size,
                                const float * test_data1, const float * test_data2,
                                const float * test_data3, const float * test_data4,
-                               const int nrc) {
+                               const int nrc, float * decoded_error = nullptr) {
     const auto * vdot = ggml_get_type_traits_cpu(qfns_cpu->vec_dot_type);
     const size_t pad  = 64;
     const size_t bx   = ggml_row_size(src0_type, test_size) + pad;
@@ -104,6 +121,14 @@ static float dot_product_error(const ggml_type_traits_cpu * qfns_cpu, ggml_type 
     if (nrc == 1) {
         float result = INFINITY;
         qfns_cpu->vec_dot(test_size, &result, 0, tmp_q1.data(), 0, tmp_q2.data(), 0, 1);
+
+        if (decoded_error) {
+            // The TBQ kernels take an F32 right operand. Check arithmetic independently of codec loss.
+            assert(qfns_cpu->vec_dot_type == GGML_TYPE_F32);
+            std::vector<float> decoded(test_size);
+            ggml_get_type_traits(src0_type)->to_float(tmp_q1.data(), decoded.data(), test_size);
+            *decoded_error = std::fabs(result - dot_product(decoded.data(), test_data2, test_size)) / test_size;
+        }
 
         const float dot_ref = dot_product(test_data1, test_data2, test_size);
         return std::fabs(result - dot_ref) / test_size;
@@ -333,8 +358,15 @@ static int test_vec_dot_q(bool verbose) {
         ggml_quantize_init(ei);
 
         if (qfns_cpu->from_float && qfns->to_float) {
+            const tbq_loss_bound * tbq = nullptr;
+            for (const auto & bound : tbq_bounds) {
+                if (bound.type == type) {
+                    tbq = &bound;
+                    break;
+                }
+            }
             const float total_error = total_quantization_error(qfns, qfns_cpu, test_size, test_data.data());
-            const float max_quantization_error =
+            const float max_quantization_error = tbq ? tbq->reconstruction :
                 type == GGML_TYPE_Q1_0    ? MAX_QUANTIZATION_TOTAL_ERROR_BINARY :
                 type == GGML_TYPE_TQ1_0   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_TQ2_0   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
@@ -358,8 +390,17 @@ static int test_vec_dot_q(bool verbose) {
                 printf("%5s reference implementation error: %s (%f)\n", ggml_type_name(type), RESULT_STR[failed], reference_error);
             }
 
-            const float vec_dot_error = dot_product_error(qfns_cpu, type, test_size, test_data.data(), test_data2.data(), nullptr, nullptr, 1);
-            const float max_allowed_error = type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_XXS ||
+            float decoded_error = INFINITY;
+            const float vec_dot_error = dot_product_error(qfns_cpu, type, test_size, test_data.data(), test_data2.data(),
+                                                          nullptr, nullptr, 1, tbq ? &decoded_error : nullptr);
+            if (tbq) {
+                failed = !(decoded_error < 1e-5f);
+                num_failed += failed;
+                if (failed || verbose) {
+                    printf("%5s decoded dot product error:      %s (%f)\n", ggml_type_name(type), RESULT_STR[failed], decoded_error);
+                }
+            }
+            const float max_allowed_error = tbq ? tbq->dot : type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_XXS ||
                 type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S
                 ? MAX_DOT_PRODUCT_ERROR_LOWBIT
                 : type == GGML_TYPE_Q1_0
