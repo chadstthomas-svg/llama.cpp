@@ -1791,6 +1791,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
                         break;
+                    case GGML_TYPE_TBQ4_0:
+                        if (kv_rows->ne[0] % OP_FLASH_ATTN_EXT_NCPSG != 0) {
+                            return false;
+                        }
+                        break;
                     default:
                         return false;
                 }
@@ -1843,6 +1848,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                         return false;
                     }
                     break;
+                case GGML_TYPE_TBQ4_0: {
+                    const int64_t block_size = ggml_blck_size(GGML_TYPE_TBQ4_0);
+                    const size_t block_bytes = ggml_type_size(GGML_TYPE_TBQ4_0);
+                    if (op->src[1]->ne[0] % block_size != 0 || op->src[2]->ne[0] % block_size != 0 ||
+                        op->src[1]->nb[0] != block_bytes || op->src[2]->nb[0] != block_bytes) {
+                        return false;
+                    }
+                    break;
+                }
                 default:
                     return false;
             }
@@ -2036,6 +2050,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_TQ2_0:
+                    case GGML_TYPE_TBQ4_0:
                         return true;
                     default:
                         return false;

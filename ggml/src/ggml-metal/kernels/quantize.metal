@@ -1,6 +1,7 @@
 #include "common.h"
 #include "dequantize.h"
 #include "quantize.h"
+#include "tbq4.h"
 
 template<typename T0, typename T1>
 kernel void kernel_cpy_t_t(
@@ -423,14 +424,14 @@ template [[host_name("kernel_get_rows_iq4_xs")]]  kernel get_rows_q_t kernel_get
 template [[host_name("kernel_get_rows_tq2_0")]]   kernel get_rows_q_t kernel_get_rows_q<block_tq2_0,   QK_NL, dequantize_tq2_0>;
 
 template<typename TS, typename TI, short QK, typename block_q, void (*quantize_func)(device const float *, device block_q &)>
-kernel void kernel_set_rows_q(
+static inline void set_rows_q(
         constant ggml_metal_kargs_set_rows & args,
         device const  void * src0,
         device const  void * src1,
         device       float * dst,
-        uint3                tgpig[[threadgroup_position_in_grid]],
-        uint                 tiitg[[thread_index_in_threadgroup]],
-        uint3                tptg [[threads_per_threadgroup]]) {
+        uint3                tgpig,
+        uint                 tiitg,
+        uint3                tptg) {
     const int32_t i03 = tgpig.z;
     const int32_t i02 = tgpig.y;
 
@@ -451,6 +452,57 @@ kernel void kernel_set_rows_q(
     for (int ind = tiitg%tptg.x; ind < args.nk0; ind += tptg.x) {
         quantize_func(src_row + QK*ind, dst_row[ind]);
     }
+}
+
+template<typename TS, typename TI, short QK, typename block_q, void (*quantize_func)(device const float *, device block_q &)>
+kernel void kernel_set_rows_q(
+        constant ggml_metal_kargs_set_rows & args,
+        device const void * src,
+        device const void * rows,
+        device float * dst,
+        uint3 group [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint3 threads [[threads_per_threadgroup]]) {
+    set_rows_q<TS, TI, QK, block_q, quantize_func>(args, src, rows, dst, group, tid, threads);
+}
+
+// TBQ4 uses a 128-value normalized FWHT codeword; each block is independent.
+static void quantize_tbq4_0(device const float * src, device block_tbq4_0 & dst) {
+    float norm_sq = 0.0f;
+    for (int j = 0; j < QK_TBQ4; ++j) {
+        norm_sq += src[j] * src[j];
+    }
+
+    const float norm = sqrt(norm_sq);
+    const float inv_norm = norm > 1e-10f ? 1.0f / norm : 0.0f;
+    float rotated[QK_TBQ4];
+    for (int j = 0; j < QK_TBQ4; ++j) {
+        rotated[j] = src[j] * inv_norm * turboq_wht_signs1[j];
+    }
+    metal_tbq4_fwht(rotated);
+    for (int j = 0; j < QK_TBQ4; ++j) {
+        rotated[j] *= turboq_wht_signs2[j];
+    }
+
+    for (int j = 0; j < QK_TBQ4; j += 2) {
+        uint8_t idx0 = 0;
+        uint8_t idx1 = 0;
+        for (int i = 0; i < 15; ++i) {
+            if (rotated[j] >= turboq_fwht_midpoints_4bit[i]) idx0++;
+            if (rotated[j + 1] >= turboq_fwht_midpoints_4bit[i]) idx1++;
+        }
+        dst.qs[j / 2] = (idx1 << 4) | idx0;
+    }
+
+    float recon_sq = 0.0f;
+    for (int j = 0; j < QK_TBQ4; ++j) {
+        const uint8_t qs = dst.qs[j / 2];
+        const uint8_t idx = (j & 1) ? (qs >> 4) : (qs & 0xF);
+        const float value = turboq_fwht_centroids_4bit[idx];
+        recon_sq += value * value;
+    }
+    const float recon_norm = sqrt(recon_sq);
+    dst.d = half(recon_norm > 1e-10f ? norm / recon_norm : norm);
 }
 
 template<typename TS, typename TI, typename block_q, void (*quantize_func)(device const float *, device block_q &)>
@@ -553,3 +605,24 @@ typedef decltype(kernel_set_rows_q<float, int64_t, QK_K, block_tq2_0, quantize_t
 template [[host_name("kernel_set_rows_f32_i64_tq2_0")]]  kernel set_rows_qK_t kernel_set_rows_q<float, int64_t, QK_K, block_tq2_0, quantize_tq2_0>;
 template [[host_name("kernel_set_rows_f32_i32_tq2_0")]]  kernel set_rows_qK_t kernel_set_rows_q<float, int32_t, QK_K, block_tq2_0, quantize_tq2_0>;
 
+kernel void kernel_set_rows_f32_i64_tbq4_0(
+        constant ggml_metal_kargs_set_rows & args,
+        device const void * src,
+        device const void * rows,
+        device float * dst,
+        uint3 group [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint3 threads [[threads_per_threadgroup]]) {
+    set_rows_q<float, int64_t, QK_TBQ4, block_tbq4_0, quantize_tbq4_0>(args, src, rows, dst, group, tid, threads);
+}
+
+kernel void kernel_set_rows_f32_i32_tbq4_0(
+        constant ggml_metal_kargs_set_rows & args,
+        device const void * src,
+        device const void * rows,
+        device float * dst,
+        uint3 group [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint3 threads [[threads_per_threadgroup]]) {
+    set_rows_q<float, int32_t, QK_TBQ4, block_tbq4_0, quantize_tbq4_0>(args, src, rows, dst, group, tid, threads);
+}

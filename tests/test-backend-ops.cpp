@@ -12748,6 +12748,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_I32, { 256, 5, 1, 3 }, { 1, 1, }, 1, false));
+    for (ggml_type idx_type : {GGML_TYPE_I32, GGML_TYPE_I64}) {
+        for (int64_t ne0 : {128, 256}) {
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_TBQ4_0, idx_type, { ne0, 5, 1, 1 }, { 1, 1 }, 1, false));
+        }
+    }
     for (ggml_type src_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         for (ggml_type type : all_types) {
             for (int b : {1, 7}) {
@@ -15808,6 +15813,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 4));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {4, 1}, 512, 3, true, true, 8, 10, GGML_PREC_F32,
         GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 4));
+
+    // TBQ4 Metal shim: dense decode and prefill, and sparse rows with an empty slice.
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {4, 1}, 320, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TBQ4_0, GGML_TYPE_TBQ4_0));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, 512, 32, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TBQ4_0, GGML_TYPE_TBQ4_0));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 512, 256, 8, 3, GGML_TYPE_TBQ4_0, true));
 
     // FLASH_ATTN_EXT: large logits
     test_cases.emplace_back(new test_flash_attn_ext_large_logits( 64,  64, 16, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
