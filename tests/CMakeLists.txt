@@ -403,6 +403,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-conv-1d.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-gelu-quick.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-clamp.cpp  LABEL "main behavior backend"  LINK ggml)
 endif()
 
 # libmtmd
@@ -442,6 +443,15 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 
     # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
+    foreach(mode reuse switch growth reset strict)
+        llama_test(test-alloc NAME test-sched-replan-${mode} LABEL "main behavior backend" ARGS --sched-replan ${mode})
+        if (mode STREQUAL "strict")
+            set(realloc_debug 2)
+        else()
+            set(realloc_debug 1)
+        endif()
+        set_tests_properties(test-sched-replan-${mode} PROPERTIES ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=${realloc_debug}")
+    endforeach()
 endif()
 
 llama_build(test-export-graph-ops.cpp)
